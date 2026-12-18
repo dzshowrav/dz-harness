@@ -220,14 +220,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) registerRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>DZ HARNESS — OpenCode v%s</title></head><body><h1>DZ HARNESS (OpenCode v%s)</h1><p>API Server running at %s</p><p><a href=\"/openapi.json\">OpenAPI Spec</a></p></body></html>", version.Version, version.Version, s.URL)
-	})
+	s.registerExtendedRoutes(mux)
 
 	mux.HandleFunc("/openapi.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -641,6 +634,26 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			})
 			return
 		}
+		if r.Method == http.MethodPost {
+			var body struct {
+				Name    string `json:"name"`
+				Replace bool   `json:"replace"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			kb := make([]byte, 16)
+			_, _ = rand.Read(kb)
+			key := hex.EncodeToString(kb)
+			rec, err := s.Opts.Store.AddMachine(body.Name, key)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"machine": rec,
+				"join":    s.URL + "/api/experimental/machine/link?token=" + key,
+			})
+			return
+		}
 		list, err := s.Opts.Store.ListMachines()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -805,6 +818,40 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				"id":   msgID,
 				"time": map[string]any{"created": created},
 			})
+		case "fork":
+			var body struct {
+				Title string `json:"title"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			forked, err := s.Opts.Store.ForkSession(sid, body.Title)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, forked)
+		case "diff":
+			ses, err := s.Opts.Store.GetSession(sid)
+			if err != nil || ses == nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+				return
+			}
+			out, _ := exec.Command("git", "-C", ses.Location.Directory, "diff").Output()
+			writeJSON(w, http.StatusOK, map[string]any{"diff": string(out)})
+		case "shell":
+			ses, err := s.Opts.Store.GetSession(sid)
+			if err != nil || ses == nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+				return
+			}
+			var body struct {
+				Command string `json:"command"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			out, err := exec.Command("sh", "-c", body.Command).CombinedOutput()
+			writeJSON(w, http.StatusOK, map[string]any{"output": string(out), "error": err != nil})
+		case "compact", "context":
+			msgs, _ := s.Opts.Store.ListMessages(sid, false, 200)
+			writeJSON(w, http.StatusOK, map[string]any{"messages": len(msgs)})
 		case "permission", "form", "inbox":
 			writeJSON(w, http.StatusOK, []any{})
 		default:

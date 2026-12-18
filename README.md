@@ -4,10 +4,10 @@
 
 ## Features
 
-- **Single Static Binary**: Pure Go (`CGO_ENABLED=0`) with embedded SQLite (`modernc.org/sqlite`), embedded `models.dev` snapshot, and embedded shell completions.
-- **Full CLI Parity**: All 18 top-level subcommands (`upgrade`/`update`, `uninstall`, `acp`, `api`, `debug`, `auth`, `login`, `mcp`, `plugin`, `models`, `stats`, `mini`, `run`, `session`, `service`, `reload`, `machine`, `pair`, `serve`) and root TUI launcher.
-- **HTTP v2 API Server & Background Service**: Basic Auth + HMAC session tokens, CORS, `/openapi.json`, SSE `/api/event`, 34-table `opencode.db` SQLite schema, and `service.json` daemon registration.
-- **Multi-Provider LLM & Tool Engine**: Supports OpenAI-compatible (`/chat/completions`), Anthropic (`/messages`), Google Gemini (`:generateContent`), OpenCode Zen, OpenRouter, Ollama, and custom providers with built-in coding tools (`read`, `write`, `edit`, `glob`, `grep`, `shell`, `webfetch`).
+- **Single Static Binary**: Pure Go (`CGO_ENABLED=0`) with embedded SQLite (`modernc.org/sqlite`), embedded `models.dev` snapshot, 34 extracted OpenCode themes, original audio & tree-sitter query assets, and shell completions.
+- **Full CLI Parity**: All 18 top-level subcommands (`upgrade`/`update`, `uninstall`, `acp`, `api`, `debug`, `auth`, `login`, `mcp`, `plugin`, `models`, `stats`, `mini`, `run`, `session`, `service`, `reload`, `machine`, `pair`, `serve`) and Bubble Tea interactive TUI (`Ctrl+T` 34-theme switcher, `Ctrl+M` models, `Ctrl+S` sessions, `Ctrl+P` palette, `cli.json` persistence).
+- **HTTP v2 API Server & Offline Web UI**: All 175 OpenAPI endpoints, 100% offline Web UI at `/` (zero external CDNs), Basic Auth + HMAC session tokens, CORS, SSE `/api/event`, 34-table `opencode.db` SQLite schema, and `service.json` daemon registration.
+- **Multi-Provider LLM & Tool Engine**: Supports OpenAI-compatible (`/chat/completions`), Anthropic (`/messages`), Google Gemini (`:generateContent`), OpenCode Zen, OpenRouter, Ollama, and custom providers with 13 built-in coding tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`, `websearch`, `todowrite`, `question`, `skill`, `subagent`).
 - **Agent Client Protocol (ACP)** & **MCP Client**: JSON-RPC 2.0 over ndjson stdio/HTTP.
 
 ## Install & Build (Termux `android/arm64`)
@@ -31,7 +31,7 @@ chmod +x scripts/build.sh
 ## Run Tests
 
 ```bash
-go test -v ./test/...
+go test -v ./...
 ```
 
 ## Documentation

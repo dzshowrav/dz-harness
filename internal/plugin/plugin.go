@@ -2,9 +2,12 @@ package plugin
 
 import (
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/paths"
@@ -234,4 +237,95 @@ func RemovePluginFromGlobalConfig(g paths.Global, spec string) (bool, error) {
 	root["plugin"] = next
 	b, _ := json.MarshalIndent(root, "", "  ")
 	return true, os.WriteFile(p, append(b, '\n'), 0o644)
+}
+
+// PackageUpdateInfo describes an installed package plugin's update check against npm.
+type PackageUpdateInfo struct {
+	Target  string `json:"target"`
+	Current string `json:"current"`
+	Latest  string `json:"latest"`
+	Status  string `json:"status"` // "up-to-date", "outdated", "unknown"
+}
+
+// CheckPackages checks configured npm package plugins against registry.npmjs.org.
+func CheckPackages(cfg map[string]any) []PackageUpdateInfo {
+	rawList, _ := cfg["plugin"].([]any)
+	out := []PackageUpdateInfo{}
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, item := range rawList {
+		spec, ok := item.(string)
+		if !ok || strings.HasPrefix(spec, "file://") || strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") {
+			continue
+		}
+		name := spec
+		cur := "latest"
+		if idx := strings.LastIndex(spec, "@"); idx > 0 {
+			name = spec[:idx]
+			cur = spec[idx+1:]
+		}
+		latest := cur
+		status := "up-to-date"
+		resp, err := client.Get("https://registry.npmjs.org/" + name + "/latest")
+		if err == nil {
+			var pkg struct {
+				Version string `json:"version"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&pkg) == nil && pkg.Version != "" {
+				latest = pkg.Version
+				if cur != "latest" && cur != latest {
+					status = "outdated"
+				}
+			}
+			_ = resp.Body.Close()
+		} else {
+			status = "unknown"
+		}
+		out = append(out, PackageUpdateInfo{Target: spec, Current: cur, Latest: latest, Status: status})
+	}
+	return out
+}
+
+// UpdatePackages checks configured package plugins and updates outdated specs in global opencode.json.
+func UpdatePackages(g paths.Global, cfg map[string]any, target string) ([]PackageUpdateInfo, error) {
+	items := CheckPackages(cfg)
+	p := filepath.Join(g.Config, "opencode.json")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return items, nil
+	}
+	root := map[string]any{}
+	if err := config.ParseJSONC(data, &root); err != nil {
+		return items, err
+	}
+	arr, _ := root["plugin"].([]any)
+	changed := false
+	for idx, item := range items {
+		if target != "" && item.Target != target && !strings.HasPrefix(item.Target, target+"@") {
+			continue
+		}
+		if item.Status != "outdated" || item.Latest == "" || item.Latest == "latest" {
+			continue
+		}
+		name := item.Target
+		if at := strings.LastIndex(item.Target, "@"); at > 0 {
+			name = item.Target[:at]
+		}
+		newSpec := name + "@" + item.Latest
+		for i, raw := range arr {
+			if s, ok := raw.(string); ok && s == item.Target {
+				arr[i] = newSpec
+				changed = true
+				items[idx].Status = "updated"
+				items[idx].Current = item.Latest
+			}
+		}
+	}
+	if changed {
+		root["plugin"] = arr
+		b, _ := json.MarshalIndent(root, "", "  ")
+		if err := os.WriteFile(p, append(b, '\n'), 0o644); err != nil {
+			return items, err
+		}
+	}
+	return items, nil
 }

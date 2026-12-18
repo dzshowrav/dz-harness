@@ -33,7 +33,7 @@
 
 ## 5. HTTP v2 API & Auth Protocol (CONFIRMED)
 - **Authentication**: HTTP Basic (`username: opencode`, constant-time SHA-256 comparison) or Bearer token; signed session tokens `<unix_exp>.<hmac_sha256_base64url>` with label `opencode-session-v1` (400-day TTL).
-- **Endpoints Implemented**: `/openapi.json`, `/api/info`, `/api/pair`, `/auth/connect/{code}`, `/api/event` (SSE), `/api/location`, `/api/location/reload`, `/api/config`, `/api/config/shell`, `/api/agent`, `/api/agent/{agentID}`, `/api/model`, `/api/model/default`, `/api/provider`, `/api/integration`, `/api/credential`, `/api/credential/{id}`, `/api/credential/{id}/activate`, `/api/mcp`, `/api/plugin`, `/api/debug/heap-dump`, `/api/session`, `/api/session/active`, `/api/session/{id}`, `/api/session/{id}/message`, `/api/session/{id}/prompt`, `/api/session/{id}/interrupt`, `/api/session/{id}/agent`, `/api/session/{id}/model`, `/api/experimental/session/stats`, `/api/experimental/session/{id}/export`, `/api/experimental/session/import`, `/api/experimental/session/{id}/wait`, `/api/experimental/job`, `/api/experimental/machine`, `/api/fs/list`, `/api/vcs`, `/api/form`.
+- **Endpoints & Assets Implemented**: All 175 OpenAPI v2 paths in `/openapi.json` (`internal/server/openapi.go`, `internal/server/server.go`, `internal/server/routes_full.go`) + 100% offline Web UI at `/`, embedded original audio assets (`internal/assets/audio/*.mp3`), tree-sitter queries (`internal/assets/queries/*.scm`), and all 34 extracted themes (`internal/assets/themes.json`).
 
 ## 6. Classification of Findings (CONFIRMED / INFERRED / UNKNOWN)
 - **CONFIRMED**:

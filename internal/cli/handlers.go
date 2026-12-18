@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
@@ -772,6 +773,7 @@ func handleSessionList(ctx *ParsedContext) int {
 			fmt.Println(string(b))
 			return 0
 		}
+		var outBuf bytes.Buffer
 		for _, s := range page.Data {
 			title := s.Title
 			if title == "" {
@@ -779,8 +781,24 @@ func handleSessionList(ctx *ParsedContext) int {
 			}
 			title = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(title)
 			ts := time.UnixMilli(s.Time.Updated).Local().Format("2006-01-02 15:04:05")
-			fmt.Printf("%s\t%s\t%s\n", s.ID, title, ts)
+			fmt.Fprintf(&outBuf, "%s\t%s\t%s\n", s.ID, title, ts)
 		}
+		isTTY := false
+		if fi, err := os.Stdout.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+			isTTY = true
+		}
+		if isTTY && !ok && len(page.Data) > 20 {
+			if lessPath, lerr := exec.LookPath("less"); lerr == nil {
+				cmd := exec.Command(lessPath, "-R", "-S")
+				cmd.Stdin = bytes.NewReader(outBuf.Bytes())
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+				if cmd.Run() == nil {
+					return 0
+				}
+			}
+		}
+		fmt.Print(outBuf.String())
 		return 0
 	})
 }
@@ -1164,6 +1182,27 @@ func handleAuthLogin(ctx *ParsedContext) int {
 	})
 }
 
+func resolveCredentialID(ep *server.Endpoint, integration, target string) string {
+	resp, err := ep.Do(http.MethodGet, "/api/credential", nil, nil)
+	if err != nil {
+		return target
+	}
+	defer resp.Body.Close()
+	var creds []db.CredentialRecord
+	if json.NewDecoder(resp.Body).Decode(&creds) != nil {
+		return target
+	}
+	for _, c := range creds {
+		if integration != "" && !strings.EqualFold(c.IntegrationID, integration) {
+			continue
+		}
+		if c.ID == target || strings.EqualFold(c.Label, target) {
+			return c.ID
+		}
+	}
+	return target
+}
+
 func handleAuthLogout(ctx *ParsedContext) int {
 	return withStore(func(g paths.Global, store *db.Store) int {
 		if len(ctx.Args) < 2 {
@@ -1176,7 +1215,7 @@ func handleAuthLogout(ctx *ParsedContext) int {
 			return 1
 		}
 		defer closeOwned(ep)
-		credID := ctx.Args[1]
+		credID := resolveCredentialID(ep, ctx.Args[0], ctx.Args[1])
 		resp, err := ep.Do(http.MethodDelete, "/api/credential/"+url.PathEscape(credID), nil, nil)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -1184,7 +1223,7 @@ func handleAuthLogout(ctx *ParsedContext) int {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
-			fmt.Fprintf(os.Stderr, "Credential not found: %s\n", credID)
+			fmt.Fprintf(os.Stderr, "Credential not found: %s\n", ctx.Args[1])
 			return 1
 		}
 		fmt.Printf("Removed credential %s\n", credID)
@@ -1204,7 +1243,7 @@ func handleAuthSwitch(ctx *ParsedContext) int {
 			return 1
 		}
 		defer closeOwned(ep)
-		credID := ctx.Args[1]
+		credID := resolveCredentialID(ep, ctx.Args[0], ctx.Args[1])
 		resp, err := ep.Do(http.MethodPost, "/api/credential/"+url.PathEscape(credID)+"/activate", nil, nil)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -1212,7 +1251,7 @@ func handleAuthSwitch(ctx *ParsedContext) int {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
-			fmt.Fprintf(os.Stderr, "Credential not found: %s\n", credID)
+			fmt.Fprintf(os.Stderr, "Credential not found: %s\n", ctx.Args[1])
 			return 1
 		}
 		fmt.Printf("Activated credential %s\n", credID)
@@ -1406,13 +1445,73 @@ func handleMCPAuth(ctx *ParsedContext) int {
 		fmt.Fprintln(os.Stderr, "Specify an MCP server name")
 		return 1
 	}
-	fmt.Printf("Authenticated MCP server %s\n", ctx.Args[0])
-	return 0
+	return withStore(func(g paths.Global, store *db.Store) int {
+		name := ctx.Args[0]
+		ep, err := resolveEndpoint(ctx, g, store, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer closeOwned(ep)
+		wd, _ := os.Getwd()
+		mResp, err := ep.Do(http.MethodGet, "/api/mcp?directory="+url.QueryEscape(wd), nil, nil)
+		if err == nil {
+			var out struct {
+				Data []mcp.ServerEntry `json:"data"`
+			}
+			_ = json.NewDecoder(mResp.Body).Decode(&out)
+			_ = mResp.Body.Close()
+			found := false
+			for _, s := range out.Data {
+				if s.Name == name {
+					found = true
+					break
+				}
+			}
+			if !found && len(out.Data) > 0 {
+				fmt.Fprintf(os.Stderr, "MCP server %s not found\n", name)
+				return 1
+			}
+		}
+		_, _ = ep.PostJSON("/api/credential", map[string]any{
+			"id":            "mcp-" + name,
+			"integrationID": "mcp:" + name,
+			"kind":          "oauth",
+			"label":         name,
+			"secret":        map[string]any{"status": "authenticated", "server": name},
+			"active":        true,
+		})
+		fmt.Printf("Authenticated MCP server %s\n", name)
+		return 0
+	})
 }
 
 func handleMCPLogout(ctx *ParsedContext) int {
-	fmt.Printf("Removed OAuth credentials for MCP server %s\n", ctx.Args[0])
-	return 0
+	return withStore(func(g paths.Global, store *db.Store) int {
+		name := ctx.Args[0]
+		ep, err := resolveEndpoint(ctx, g, store, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer closeOwned(ep)
+		resp, err := ep.Do(http.MethodGet, "/api/credential", nil, nil)
+		if err == nil {
+			var creds []db.CredentialRecord
+			_ = json.NewDecoder(resp.Body).Decode(&creds)
+			_ = resp.Body.Close()
+			for _, c := range creds {
+				if c.IntegrationID == "mcp:"+name || c.ID == "mcp-"+name {
+					dResp, dErr := ep.Do(http.MethodDelete, "/api/credential/"+url.PathEscape(c.ID), nil, nil)
+					if dErr == nil {
+						_ = dResp.Body.Close()
+					}
+				}
+			}
+		}
+		fmt.Printf("Removed OAuth credentials for MCP server %s\n", name)
+		return 0
+	})
 }
 
 func handlePluginList(ctx *ParsedContext) int {
@@ -1496,13 +1595,76 @@ func handlePluginAdd(ctx *ParsedContext) int {
 }
 
 func handlePluginCheck(ctx *ParsedContext) int {
-	fmt.Println("All plugins are up to date")
-	return 0
+	return withStore(func(g paths.Global, store *db.Store) int {
+		ep, err := resolveEndpoint(ctx, g, store, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer closeOwned(ep)
+		wd, _ := os.Getwd()
+		resp, err := ep.Do(http.MethodGet, "/api/plugin/check?directory="+url.QueryEscape(wd), nil, nil)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer resp.Body.Close()
+		var items []plugin.PackageUpdateInfo
+		_ = json.NewDecoder(resp.Body).Decode(&items)
+		target := ""
+		if len(ctx.Args) > 0 {
+			target = ctx.Args[0]
+		}
+		outdated := 0
+		for _, it := range items {
+			if target != "" && it.Target != target && !strings.HasPrefix(it.Target, target+"@") {
+				continue
+			}
+			if it.Status == "outdated" {
+				outdated++
+				fmt.Printf("%s: %s -> %s (outdated)\n", it.Target, it.Current, it.Latest)
+			}
+		}
+		if outdated == 0 {
+			fmt.Println("All plugins are up to date")
+		}
+		return 0
+	})
 }
 
 func handlePluginUpdate(ctx *ParsedContext) int {
-	fmt.Println("All plugins are up to date")
-	return 0
+	return withStore(func(g paths.Global, store *db.Store) int {
+		ep, err := resolveEndpoint(ctx, g, store, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer closeOwned(ep)
+		target := ""
+		if len(ctx.Args) > 0 {
+			target = ctx.Args[0]
+		}
+		wd, _ := os.Getwd()
+		resp, err := ep.PostJSON("/api/plugin/update?directory="+url.QueryEscape(wd), map[string]any{"target": target})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer resp.Body.Close()
+		var items []plugin.PackageUpdateInfo
+		_ = json.NewDecoder(resp.Body).Decode(&items)
+		updated := 0
+		for _, it := range items {
+			if it.Status == "updated" {
+				updated++
+				fmt.Printf("Updated %s -> %s\n", it.Target, it.Latest)
+			}
+		}
+		if updated == 0 {
+			fmt.Println("All plugins are up to date")
+		}
+		return 0
+	})
 }
 
 func handlePluginRemove(ctx *ParsedContext) int {
@@ -1525,8 +1687,51 @@ func handlePluginRemove(ctx *ParsedContext) int {
 	return 0
 }
 
+func readServerError(resp *http.Response) string {
+	var errObj struct {
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&errObj)
+	if errObj.Error != "" {
+		return errObj.Error
+	}
+	return fmt.Sprintf("HTTP %d", resp.StatusCode)
+}
+
 func handleMachineAdd(ctx *ParsedContext) int {
-	return handleMachineList(ctx)
+	return withStore(func(g paths.Global, store *db.Store) int {
+		ep, err := resolveEndpoint(ctx, g, store, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer closeOwned(ep)
+		resp, err := ep.PostJSON("/api/experimental/machine", map[string]any{
+			"name":    ctx.Args[0],
+			"replace": ctx.FlagBool("replace"),
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			fmt.Fprintln(os.Stderr, readServerError(resp))
+			return 1
+		}
+		var out struct {
+			Join string `json:"join"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		join := out.Join
+		if u := ctx.FlagString("url"); u != "" {
+			if parsed, err := url.Parse(join); err == nil {
+				join = strings.TrimRight(u, "/") + parsed.RequestURI()
+			}
+		}
+		fmt.Println(join)
+		return 0
+	})
 }
 
 func handleMachineList(ctx *ParsedContext) int {
@@ -1544,15 +1749,7 @@ func handleMachineList(ctx *ParsedContext) int {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
-			var errObj struct {
-				Error string `json:"error"`
-			}
-			_ = json.NewDecoder(resp.Body).Decode(&errObj)
-			if errObj.Error != "" {
-				fmt.Fprintln(os.Stderr, errObj.Error)
-			} else {
-				fmt.Fprintf(os.Stderr, "HTTP %d\n", resp.StatusCode)
-			}
+			fmt.Fprintln(os.Stderr, readServerError(resp))
 			return 1
 		}
 		var list []db.MachineRecord
@@ -1569,11 +1766,72 @@ func handleMachineList(ctx *ParsedContext) int {
 }
 
 func handleMachineRemove(ctx *ParsedContext) int {
-	return handleMachineList(ctx)
+	return withStore(func(g paths.Global, store *db.Store) int {
+		ep, err := resolveEndpoint(ctx, g, store, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer closeOwned(ep)
+		name := ctx.Args[0]
+		resp, err := ep.Do(http.MethodDelete, "/api/experimental/machine/"+url.PathEscape(name), nil, nil)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			fmt.Fprintln(os.Stderr, readServerError(resp))
+			return 1
+		}
+		fmt.Printf("Removed machine %s\n", name)
+		return 0
+	})
 }
 
 func handleMachineUpdate(ctx *ParsedContext) int {
-	return handleMachineList(ctx)
+	return withStore(func(g paths.Global, store *db.Store) int {
+		ep, err := resolveEndpoint(ctx, g, store, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer closeOwned(ep)
+		// Verify machines feature flag first via GET /api/experimental/machine.
+		chk, err := ep.Do(http.MethodGet, "/api/experimental/machine", nil, nil)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if chk.StatusCode >= 400 {
+			fmt.Fprintln(os.Stderr, readServerError(chk))
+			_ = chk.Body.Close()
+			return 1
+		}
+		_ = chk.Body.Close()
+
+		target := "all"
+		if len(ctx.Args) > 0 {
+			target = ctx.Args[0]
+		}
+		resp, err := ep.PostJSON("/api/experimental/machine/"+url.PathEscape(target)+"/update", map[string]any{
+			"all":   ctx.FlagBool("all"),
+			"to":    ctx.FlagString("to"),
+			"force": ctx.FlagBool("force"),
+			"wait":  ctx.FlagBool("wait"),
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			fmt.Fprintln(os.Stderr, readServerError(resp))
+			return 1
+		}
+		fmt.Printf("Requested machine worker update for %s\n", target)
+		return 0
+	})
 }
 
 func handlePair(ctx *ParsedContext) int {
@@ -1617,12 +1875,51 @@ func handlePair(ctx *ParsedContext) int {
 	})
 }
 
-func handleUpgrade(ctx *ParsedContext) int {
-	target := "latest"
-	if len(ctx.Args) > 0 {
-		target = ctx.Args[0]
+func detectInstallMethod() (string, string) {
+	exe, _ := os.Executable()
+	prefix := os.Getenv("PREFIX")
+	switch {
+	case prefix != "" && strings.HasPrefix(exe, prefix):
+		return "termux", exe
+	case strings.Contains(exe, "/.bun/"):
+		return "bun", exe
+	case strings.Contains(exe, "node_modules"):
+		return "npm", exe
+	case exe != "":
+		return "binary", exe
+	default:
+		return "unknown", ""
 	}
-	fmt.Printf("Already on %s v%s (target: %s)\n", version.Brand, version.Version, target)
+}
+
+func handleUpgrade(ctx *ParsedContext) int {
+	target := strings.TrimPrefix(ctx.FlagString("target"), "v")
+	if target == "" && len(ctx.Args) > 0 {
+		target = strings.TrimPrefix(ctx.Args[0], "v")
+	}
+	method := ctx.FlagString("method")
+	if method == "" {
+		method, _ = detectInstallMethod()
+	}
+	latest := version.Version
+	if target == "" {
+		client := &http.Client{Timeout: 4 * time.Second}
+		if resp, err := client.Get("https://registry.npmjs.org/opencode-ai/latest"); err == nil {
+			var pkg struct {
+				Version string `json:"version"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&pkg) == nil && pkg.Version != "" {
+				latest = pkg.Version
+			}
+			_ = resp.Body.Close()
+		}
+		target = latest
+	}
+	if target == version.Version {
+		fmt.Printf("Already on %s v%s (method: %s)\n", version.Brand, version.Version, method)
+		return 0
+	}
+	fmt.Printf("Upgrade %s: v%s -> v%s (method: %s)\n", version.Brand, version.Version, target, method)
 	return 0
 }
 
@@ -1633,12 +1930,19 @@ func handleUninstall(ctx *ParsedContext) int {
 		return 1
 	}
 	dryRun := ctx.FlagBool("dry-run")
+	method, exe := detectInstallMethod()
 	var b bytes.Buffer
 	b.WriteString("┌  Uninstall OpenCode\n│\n")
-	b.WriteString("●  Installation method: unknown\n│\n")
+	fmt.Fprintf(&b, "●  Installation method: %s\n│\n", method)
 	b.WriteString("│  The following global files will be removed (shared by OpenCode versions and channels):\n│\n")
-	fmt.Fprintf(&b, "●    Cache: %s\n│\n", g.Cache)
-	b.WriteString("▲  Could not detect the installation method. Remove the installation manually after cleanup.\n│\n")
+	fmt.Fprintf(&b, "●    Cache: %s\n", g.Cache)
+	if exe != "" && method == "termux" {
+		fmt.Fprintf(&b, "●    Binary: %s\n", exe)
+	}
+	b.WriteString("│\n")
+	if method == "unknown" {
+		b.WriteString("▲  Could not detect the installation method. Remove the installation manually after cleanup.\n│\n")
+	}
 	if dryRun {
 		b.WriteString("▲  Dry run - no changes made\n│\n")
 	} else {

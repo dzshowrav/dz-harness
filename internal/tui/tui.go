@@ -19,8 +19,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/models"
+	"github.com/dzshowrav/dz-harness/internal/paths"
 	"github.com/dzshowrav/dz-harness/internal/runner"
 	"github.com/dzshowrav/dz-harness/internal/server"
 	"github.com/dzshowrav/dz-harness/internal/version"
@@ -48,6 +50,7 @@ const (
 	overlayModels
 	overlayAgents
 	overlaySessions
+	overlayThemes
 )
 
 type chatTool struct {
@@ -94,6 +97,9 @@ type tuiModel struct {
 	opts      Options
 	dir       string
 	pal       Palette
+	themeName string
+	cliPath   string
+	cliCfg    config.CLIConfig
 	width     int
 	height    int
 	ready     bool
@@ -153,7 +159,16 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	dir, _ := os.Getwd()
-	pal := defaultPalette()
+	g, _ := paths.Resolve()
+	cliCfg, cliPath, _ := config.LoadCLIConfig(g)
+	if cliCfg == nil {
+		cliCfg = config.CLIConfig{}
+	}
+	themeName, _ := cliCfg["theme"].(string)
+	if themeName == "" {
+		themeName = "opencode"
+	}
+	pal := paletteForTheme(themeName)
 
 	ti := textinput.New()
 	ti.Placeholder = "Ask anything... (/ for commands, Tab to switch agent)"
@@ -179,7 +194,15 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	modelRef := opts.Model
 	if modelRef == "" {
-		modelRef = "opencode/big-pickle"
+		if savedModel, ok := cliCfg["model"].(string); ok && savedModel != "" {
+			modelRef = savedModel
+		} else {
+			modelRef = "opencode/big-pickle"
+		}
+	}
+	sidebar := !opts.Mini
+	if savedSB, ok := cliCfg["sidebar"].(bool); ok && !opts.Mini {
+		sidebar = savedSB
 	}
 
 	m := &tuiModel{
@@ -187,9 +210,12 @@ func Run(ctx context.Context, opts Options) error {
 		opts:        opts,
 		dir:         dir,
 		pal:         pal,
+		themeName:   themeName,
+		cliPath:     cliPath,
+		cliCfg:      cliCfg,
 		width:       80,
 		height:      24,
-		sidebar:     !opts.Mini,
+		sidebar:     sidebar,
 		agentName:   agentName,
 		modelRef:    modelRef,
 		input:       ti,
@@ -562,8 +588,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+s":
 			m.openOverlay(overlaySessions)
 			return m, textinput.Blink
+		case "ctrl+t":
+			m.openOverlay(overlayThemes)
+			return m, textinput.Blink
 		case "ctrl+b":
 			m.sidebar = !m.sidebar
+			m.saveCLISetting("sidebar", m.sidebar)
 			m.resizeLayout()
 			m.refreshViewport()
 			return m, nil
@@ -736,7 +766,7 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 	case "/help":
 		m.entries = append(m.entries, chatEntry{
 			Role: "system",
-			Text: "Slash commands:\n  /new        Create a new session\n  /models     Open model picker (Ctrl+M)\n  /agents     Open agent picker (Tab cycles)\n  /sessions   Open session switcher (Ctrl+S)\n  /thinking   Toggle thinking blocks\n  /sidebar    Toggle info sidebar (Ctrl+B)\n  /clear      Clear transcript view\n  /exit       Quit TUI",
+			Text: "Slash commands:\n  /new        Create a new session\n  /models     Open model picker (Ctrl+M)\n  /agents     Open agent picker (Tab cycles)\n  /sessions   Open session switcher (Ctrl+S)\n  /themes     Open theme picker (Ctrl+T)\n  /thinking   Toggle thinking blocks\n  /sidebar    Toggle info sidebar (Ctrl+B)\n  /clear      Clear transcript view\n  /exit       Quit TUI",
 		})
 	case "/models":
 		m.openOverlay(overlayModels)
@@ -744,6 +774,8 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		m.openOverlay(overlayAgents)
 	case "/sessions":
 		m.openOverlay(overlaySessions)
+	case "/themes", "/theme":
+		m.openOverlay(overlayThemes)
 	case "/new":
 		*cmds = append(*cmds, m.newSessionCmd())
 	case "/thinking":
@@ -754,6 +786,7 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		})
 	case "/sidebar":
 		m.sidebar = !m.sidebar
+		m.saveCLISetting("sidebar", m.sidebar)
 		m.resizeLayout()
 	case "/clear":
 		m.entries = nil
@@ -788,6 +821,7 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			{Label: "Switch Model", Hint: "Ctrl+M", Value: "models"},
 			{Label: "Switch Agent", Hint: "Tab", Value: "agents"},
 			{Label: "Switch Session", Hint: "Ctrl+S", Value: "sessions"},
+			{Label: "Switch Theme", Hint: "Ctrl+T", Value: "themes"},
 			{Label: "New Session", Hint: "/new", Value: "new"},
 			{Label: "Toggle Sidebar", Hint: "Ctrl+B", Value: "sidebar"},
 			{Label: "Toggle Thinking", Hint: "/thinking", Value: "thinking"},
@@ -827,6 +861,16 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			hint := time.UnixMilli(s.Time.Updated).Local().Format("Jan 02 15:04")
 			if q == "" || strings.Contains(strings.ToLower(lbl+" "+s.ID), q) {
 				items = append(items, overlayItem{Label: lbl, Hint: hint, Value: s.ID})
+			}
+		}
+	case overlayThemes:
+		for _, name := range AvailableThemes() {
+			hint := ""
+			if name == m.themeName {
+				hint = "active"
+			}
+			if q == "" || strings.Contains(strings.ToLower(name), q) {
+				items = append(items, overlayItem{Label: name, Hint: hint, Value: name})
 			}
 		}
 	}
@@ -869,10 +913,13 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.openOverlay(overlayAgents)
 			case "sessions":
 				m.openOverlay(overlaySessions)
+			case "themes":
+				m.openOverlay(overlayThemes)
 			case "new":
 				*cmds = append(*cmds, m.newSessionCmd())
 			case "sidebar":
 				m.sidebar = !m.sidebar
+				m.saveCLISetting("sidebar", m.sidebar)
 				m.resizeLayout()
 			case "thinking":
 				m.thinking = !m.thinking
@@ -883,12 +930,16 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			}
 		case overlayModels:
 			m.modelRef = sel.Value
+			m.saveCLISetting("model", sel.Value)
 			*cmds = append(*cmds, m.switchModelCmd(sel.Value))
 		case overlayAgents:
 			m.agentName = sel.Value
 			*cmds = append(*cmds, m.switchAgentCmd(sel.Value))
 		case overlaySessions:
 			*cmds = append(*cmds, m.loadSessionCmd(sel.Value))
+		case overlayThemes:
+			m.applyTheme(sel.Value)
+			m.saveCLISetting("theme", sel.Value)
 		}
 		m.refreshViewport()
 		return tea.Batch(*cmds...)
@@ -1170,12 +1221,12 @@ func (m *tuiModel) View() string {
 	var slashHint string
 	if strings.HasPrefix(m.input.Value(), "/") && m.overlay == overlayNone {
 		slashHint = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Padding(0, 1).Render(
-			"Commands: /help  /new  /models  /agents  /sessions  /thinking  /sidebar  /clear  /exit",
+			"Commands: /help  /new  /models  /agents  /sessions  /themes  /thinking  /sidebar  /clear  /exit",
 		)
 	}
 
 	footerLeft := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
-		truncateStr("Tab agent  Ctrl+M model  Ctrl+S sessions  Ctrl+P palette  Ctrl+B sidebar  Ctrl+C quit", totalW),
+		truncateStr("Tab agent  Ctrl+M model  Ctrl+S sessions  Ctrl+T theme  Ctrl+P palette  Ctrl+B sidebar", totalW),
 	)
 	footer := lipgloss.NewStyle().Padding(0, 1).Render(footerLeft)
 	if slashHint != "" {
@@ -1206,6 +1257,8 @@ func (m *tuiModel) renderSidebar(w, h int) string {
 		"",
 		sect("AGENT", m.agentName),
 		"",
+		sect("THEME", truncateStr(m.themeName, w-4)),
+		"",
 		sect("TOKENS", fmt.Sprintf("in: %d\nout: %d\ncost: $%.4f", m.tokensIn, m.tokensOut, m.cost)),
 		"",
 		sect("SERVER", truncateStr(m.opts.Endpoint.URL, w-4)),
@@ -1230,6 +1283,8 @@ func (m *tuiModel) renderOverlay() string {
 		title = "Select Agent"
 	case overlaySessions:
 		title = "Switch Session"
+	case overlayThemes:
+		title = "Select Theme"
 	}
 
 	modalW := minInt(60, maxInt(30, m.width-4))
@@ -1282,6 +1337,27 @@ func (m *tuiModel) renderOverlay() string {
 		Padding(1, 2).
 		Width(modalW).
 		Render(inner)
+}
+
+func (m *tuiModel) applyTheme(name string) {
+	m.themeName = name
+	m.pal = paletteForTheme(name)
+	m.input.TextStyle = lipgloss.NewStyle().Foreground(m.pal.Text)
+	m.input.PlaceholderStyle = lipgloss.NewStyle().Foreground(m.pal.TextMuted)
+	m.filterInput.PromptStyle = lipgloss.NewStyle().Foreground(m.pal.Primary).Bold(true)
+	m.filterInput.TextStyle = lipgloss.NewStyle().Foreground(m.pal.Text)
+	m.spin.Style = lipgloss.NewStyle().Foreground(m.pal.Primary)
+}
+
+func (m *tuiModel) saveCLISetting(key string, val any) {
+	if m.cliPath == "" {
+		return
+	}
+	if m.cliCfg == nil {
+		m.cliCfg = config.CLIConfig{}
+	}
+	m.cliCfg[key] = val
+	_ = config.SaveCLIConfig(m.cliPath, m.cliCfg)
 }
 
 func truncateStr(s string, max int) string {

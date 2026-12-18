@@ -21,7 +21,7 @@ import (
 
 // Specs returns all built-in tool definitions for LLM calls.
 func Specs() []provider.ToolSpec {
-	return []provider.ToolSpec{
+	specs := []provider.ToolSpec{
 		{
 			Name:        "read",
 			Description: "Read a file from the local filesystem with line numbers.",
@@ -110,6 +110,7 @@ func Specs() []provider.ToolSpec {
 			},
 		},
 	}
+	return append(specs, extraSpecs()...)
 }
 
 // Execute runs a built-in tool call inside baseDir and returns (output, metadata, error).
@@ -323,6 +324,24 @@ func Execute(ctx context.Context, baseDir, name string, input map[string]any) (s
 			return "", nil, err
 		}
 		return string(body), map[string]any{"status": resp.StatusCode}, nil
+
+	case "patch", "apply_patch":
+		return executePatch(baseDir, strArg("patchText", "patch"), resolvePath)
+
+	case "websearch":
+		return executeWebSearch(ctx, strArg("query"), intArg("numResults", 5))
+
+	case "todowrite":
+		return executeTodoWrite(baseDir, input["todos"])
+
+	case "question":
+		return executeQuestion(input["questions"])
+
+	case "skill":
+		return executeSkill(baseDir, strArg("name"))
+
+	case "subagent", "task":
+		return executeSubagent(ctx, baseDir, strArg("subagent_type", "agent"), strArg("prompt"))
 
 	default:
 		b, _ := json.Marshal(input)

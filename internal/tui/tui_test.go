@@ -79,4 +79,19 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 	if !strings.Contains(ov, "Select Model") || !strings.Contains(ov, "opencode/big-pickle") {
 		t.Fatalf("expected model picker overlay; got:\n%s", ov)
 	}
+
+	// Test 34-theme picker overlay & live theme application
+	themes := AvailableThemes()
+	if len(themes) != 34 {
+		t.Fatalf("expected 34 themes in TUI, got %d", len(themes))
+	}
+	m.applyTheme("tokyonight")
+	if m.pal.Bg != paletteForTheme("tokyonight").Bg {
+		t.Fatalf("expected tokyonight palette to apply")
+	}
+	m.openOverlay(overlayThemes)
+	thOv := m.View()
+	if !strings.Contains(thOv, "Select Theme") {
+		t.Fatalf("expected theme picker overlay; got:\n%s", thOv)
+	}
 }

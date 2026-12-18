@@ -51,6 +51,30 @@ func RunNonInteractive(ctx context.Context, in RunInput) error {
 		return errors.New("--worktree starts a new session and cannot be combined with --continue or --session")
 	}
 	dir, _ := os.Getwd()
+	if in.HasWT {
+		wtResp, wtErr := in.Endpoint.PostJSON("/api/worktree?directory="+url.QueryEscape(dir), map[string]any{"name": in.Worktree})
+		if wtErr != nil {
+			return wtErr
+		}
+		defer wtResp.Body.Close()
+		if wtResp.StatusCode >= 400 {
+			var errObj struct {
+				Error string `json:"error"`
+			}
+			_ = json.NewDecoder(wtResp.Body).Decode(&errObj)
+			if errObj.Error != "" {
+				return errors.New(errObj.Error)
+			}
+			return fmt.Errorf("failed to create worktree: HTTP %d", wtResp.StatusCode)
+		}
+		var wt db.WorktreeRecord
+		if err := json.NewDecoder(wtResp.Body).Decode(&wt); err == nil && wt.Directory != "" {
+			dir = wt.Directory
+			if in.Format != "json" {
+				fmt.Fprintf(os.Stderr, "worktree %s\n", dir)
+			}
+		}
+	}
 	argMsg := strings.Join(in.Message, " ")
 
 	var piped string
@@ -129,6 +153,21 @@ func RunNonInteractive(ctx context.Context, in RunInput) error {
 			}
 			_ = resp.Body.Close()
 		}
+	}
+	if in.Fork && sessionID != "" {
+		fResp, fErr := in.Endpoint.PostJSON("/api/session/"+url.PathEscape(sessionID)+"/fork", map[string]any{"title": in.Title})
+		if fErr != nil {
+			return fErr
+		}
+		defer fResp.Body.Close()
+		if fResp.StatusCode >= 400 {
+			return fmt.Errorf("failed to fork session %s: HTTP %d", sessionID, fResp.StatusCode)
+		}
+		var forked db.SessionInfo
+		if err := json.NewDecoder(fResp.Body).Decode(&forked); err != nil {
+			return err
+		}
+		sessionID = forked.ID
 	}
 	if sessionID == "" {
 		var modelRef *db.ModelRef

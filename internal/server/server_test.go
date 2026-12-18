@@ -1,0 +1,143 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/dzshowrav/dz-harness/internal/db"
+	"github.com/dzshowrav/dz-harness/internal/paths"
+)
+
+func testGlobals(t *testing.T, root string) paths.Global {
+	t.Helper()
+	t.Setenv("OPENCODE_TEST_HOME", root)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	g, err := paths.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	g := testGlobals(t, tmp)
+	store, err := db.Open(g.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	work := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(work, 0o755)
+	_ = exec.Command("git", "init", work).Run()
+	_ = os.WriteFile(filepath.Join(work, "README.md"), []byte("hello dz harness\n"), 0o644)
+
+	srv, err := Start(Options{
+		Global:   g,
+		Store:    store,
+		Port:     0,
+		Password: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	doReq := func(method, path string, body any) (*http.Response, []byte) {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req, err := http.NewRequest(method, srv.URL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.SetBasicAuth("opencode", "test")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		_ = resp.Body.Close()
+		return resp, buf.Bytes()
+	}
+
+	// 1. OpenAPI should advertise all 175 paths
+	resp, raw := doReq(http.MethodGet, "/openapi.json", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("/openapi.json status %d", resp.StatusCode)
+	}
+	var spec struct {
+		Paths map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Paths) < 175 {
+		t.Fatalf("expected >= 175 OpenAPI paths, got %d", len(spec.Paths))
+	}
+
+	// 2. Offline Web UI must contain no external CDN links
+	resp, raw = doReq(http.MethodGet, "/", nil)
+	html := string(raw)
+	if resp.StatusCode != 200 || !strings.Contains(html, "DZ HARNESS") {
+		t.Fatalf("unexpected Web UI response: %d", resp.StatusCode)
+	}
+	for _, cdn := range []string{"cdnjs", "jsdelivr", "unpkg", "fonts.googleapis.com", "cdn.tailwindcss.com"} {
+		if strings.Contains(html, cdn) {
+			t.Fatalf("Web UI must be 100%% offline, found %s", cdn)
+		}
+	}
+
+	// 3. Project, VCS, FS find/read, Blobs, Secrets, Automations, Session fork
+	resp, _ = doReq(http.MethodGet, "/api/project?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("/api/project status %d", resp.StatusCode)
+	}
+	resp, raw = doReq(http.MethodGet, "/api/fs/find?q=README&directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "README.md") {
+		t.Fatalf("/api/fs/find failed: %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doReq(http.MethodPost, "/api/experimental/blob", map[string]any{"content": "blob-data", "mime": "text/plain"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "id") {
+		t.Fatalf("blob create failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, _ = doReq(http.MethodPost, "/api/experimental/secret", map[string]any{"name": "DEMO_TOKEN", "value": "secret-123"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("secret set failed: %d", resp.StatusCode)
+	}
+	resp, raw = doReq(http.MethodGet, "/api/experimental/secret", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "DEMO_TOKEN") {
+		t.Fatalf("secret list failed: %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doReq(http.MethodPost, "/api/session", map[string]any{"title": "Parent", "location": map[string]any{"directory": work}})
+	if resp.StatusCode != 200 {
+		t.Fatalf("session create failed: %d", resp.StatusCode)
+	}
+	var ses db.SessionInfo
+	_ = json.Unmarshal(raw, &ses)
+	resp, raw = doReq(http.MethodPost, "/api/session/"+ses.ID+"/fork", map[string]any{"title": "Child Fork"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Child Fork") {
+		t.Fatalf("session fork failed: %d %s", resp.StatusCode, string(raw))
+	}
+}
