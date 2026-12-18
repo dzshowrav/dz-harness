@@ -144,4 +144,17 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 	if m.overlay != overlaySettings || !strings.Contains(m.View(), "Settings") {
 		t.Fatalf("expected Settings modal")
 	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	var cmds []tea.Cmd
+	m.handleSlashCommand("/connect", &cmds)
+	connView := m.View()
+	if m.overlay != overlayConnect || !strings.Contains(connView, "Anthropic") || !strings.Contains(connView, "OpenAI") {
+		t.Fatalf("expected populated /connect provider list; got:\n%s", connView)
+	}
+	m.filterInput.SetValue("anthropic")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.connectInteg != "anthropic" || !m.connectPromptKey || !strings.Contains(m.View(), "API Key: anthropic") {
+		t.Fatalf("expected API key prompt for anthropic; state=%q prompt=%v", m.connectInteg, m.connectPromptKey)
+	}
 }

@@ -178,3 +178,63 @@ func KnownEnvIntegrations() []struct {
 		{ID: "firecrawl", Name: "Firecrawl", EnvVars: []string{"FIRECRAWL_API_KEY"}},
 	}
 }
+
+// IntegrationSpec describes a provider or service integration for /api/integration and /connect.
+type IntegrationSpec struct {
+	ID       string
+	Name     string
+	EnvVars  []string
+	Category string
+}
+
+// AllIntegrations returns popular providers first followed by all catalog providers & external services.
+func AllIntegrations() []IntegrationSpec {
+	popularOrder := []string{
+		"opencode", "anthropic", "openai", "google",
+		"github-copilot", "openrouter", "xai", "groq", "deepseek", "mistral", "ollama",
+	}
+	popRank := map[string]int{}
+	for i, id := range popularOrder {
+		popRank[id] = i + 1
+	}
+	cat := LoadCatalog()
+	byID := map[string]IntegrationSpec{}
+	for id, prov := range cat {
+		name := prov.Name
+		if name == "" {
+			name = id
+		}
+		catLabel := "Services"
+		if popRank[id] > 0 {
+			catLabel = "Popular"
+		}
+		byID[id] = IntegrationSpec{ID: id, Name: name, EnvVars: prov.Env, Category: catLabel}
+	}
+	for _, k := range KnownEnvIntegrations() {
+		if _, ok := byID[k.ID]; !ok {
+			catLabel := "Services"
+			if popRank[k.ID] > 0 {
+				catLabel = "Popular"
+			}
+			byID[k.ID] = IntegrationSpec{ID: k.ID, Name: k.Name, EnvVars: k.EnvVars, Category: catLabel}
+		}
+	}
+	out := make([]IntegrationSpec, 0, len(byID))
+	for _, item := range byID {
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := popRank[out[i].ID], popRank[out[j].ID]
+		if ri != rj {
+			if ri == 0 {
+				return false
+			}
+			if rj == 0 {
+				return true
+			}
+			return ri < rj
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}

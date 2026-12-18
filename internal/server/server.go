@@ -376,7 +376,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/model", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
-		cfg := config.MergedConfig(s.Opts.Global, dir)
+		cfg := s.configWithCredentials(dir)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"location": db.LocationRef{Directory: dir},
 			"data":     models.ActiveModels(cfg),
@@ -385,7 +385,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/model/default", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
-		cfg := config.MergedConfig(s.Opts.Global, dir)
+		cfg := s.configWithCredentials(dir)
 		if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
 			parts := strings.SplitN(m, "/", 2)
 			writeJSON(w, http.StatusOK, db.ModelRef{ProviderID: parts[0], ID: parts[1]})
@@ -401,7 +401,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/provider", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
-		cfg := config.MergedConfig(s.Opts.Global, dir)
+		cfg := s.configWithCredentials(dir)
 		list := models.ActiveModels(cfg)
 		seen := map[string]bool{}
 		provs := []map[string]any{}
@@ -425,6 +425,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		type integEntry struct {
 			ID          string      `json:"id"`
 			Name        string      `json:"name"`
+			Category    string      `json:"category,omitempty"`
+			Env         []string    `json:"env,omitempty"`
 			Connections []connEntry `json:"connections"`
 		}
 		creds, _ := s.Opts.Store.ListCredentials()
@@ -438,7 +440,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			})
 		}
 		out := []integEntry{}
-		for _, ki := range models.KnownEnvIntegrations() {
+		for _, ki := range models.AllIntegrations() {
 			conns := append([]connEntry{}, byInteg[ki.ID]...)
 			for _, envName := range ki.EnvVars {
 				if os.Getenv(envName) != "" {
@@ -448,10 +450,49 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			out = append(out, integEntry{
 				ID:          ki.ID,
 				Name:        ki.Name,
+				Category:    ki.Category,
+				Env:         ki.EnvVars,
 				Connections: conns,
 			})
 		}
 		writeJSON(w, http.StatusOK, out)
+	})
+	mux.HandleFunc("/api/integration/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/integration/")
+		parts := strings.Split(rest, "/")
+		id := parts[0]
+		if len(parts) >= 3 && parts[1] == "connect" && parts[2] == "key" && r.Method == http.MethodPost {
+			var body struct {
+				Key   string `json:"key"`
+				Label string `json:"label"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Label == "" {
+				body.Label = id
+			}
+			rec := db.CredentialRecord{
+				ID:            db.NewID("crd"),
+				IntegrationID: id,
+				Label:         body.Label,
+				Value:         map[string]any{"type": "api", "key": body.Key},
+				Active:        true,
+			}
+			created, _, err := s.Opts.Store.CreateCredential(rec)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			_ = s.Opts.Store.ActivateCredential(created.ID)
+			writeJSON(w, http.StatusOK, created)
+			return
+		}
+		for _, ki := range models.AllIntegrations() {
+			if ki.ID == id {
+				writeJSON(w, http.StatusOK, map[string]any{"id": ki.ID, "name": ki.Name, "category": ki.Category, "env": ki.EnvVars})
+				return
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Integration not found"})
 	})
 
 	mux.HandleFunc("/api/credential", func(w http.ResponseWriter, r *http.Request) {
@@ -909,7 +950,7 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 	s.publish(Event{Type: "session.inbox.delivered", Location: loc, Data: map[string]any{"sessionID": ses.ID, "inboxID": promptID}})
 	s.publish(Event{Type: "session.execution.started", Location: loc, Data: map[string]any{"sessionID": ses.ID}})
 
-	cfg := config.MergedConfig(s.Opts.Global, ses.Location.Directory)
+	cfg := s.configWithCredentials(ses.Location.Directory)
 	providerID, modelID := "opencode", "big-pickle"
 	if ses.Model != nil && ses.Model.ProviderID != "" {
 		providerID = ses.Model.ProviderID
@@ -1102,4 +1143,56 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 func ReadBodyString(r io.Reader) string {
 	b, _ := io.ReadAll(io.LimitReader(r, 4*1024*1024))
 	return string(b)
+}
+
+func (s *Server) configWithCredentials(dir string) map[string]any {
+	cfg := config.MergedConfig(s.Opts.Global, dir)
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	creds, err := s.Opts.Store.ListCredentials()
+	if err != nil || len(creds) == 0 {
+		return cfg
+	}
+	provs, ok := cfg["provider"].(map[string]any)
+	if !ok || provs == nil {
+		provs = map[string]any{}
+		cfg["provider"] = provs
+	}
+	// Prefer active credentials; fallback to first matching credential per integration.
+	picked := map[string]db.CredentialRecord{}
+	for _, c := range creds {
+		if _, exists := picked[c.IntegrationID]; !exists || c.Active {
+			picked[c.IntegrationID] = c
+		}
+	}
+	for integID, c := range picked {
+		if strings.HasPrefix(integID, "mcp:") {
+			continue
+		}
+		var key string
+		for _, k := range []string{"key", "apiKey", "token", "access_token"} {
+			if v, ok := c.Value[k].(string); ok && v != "" {
+				key = v
+				break
+			}
+		}
+		if key == "" {
+			continue
+		}
+		pm, _ := provs[integID].(map[string]any)
+		if pm == nil {
+			pm = map[string]any{}
+			provs[integID] = pm
+		}
+		opts, _ := pm["options"].(map[string]any)
+		if opts == nil {
+			opts = map[string]any{}
+			pm["options"] = opts
+		}
+		if _, hasKey := opts["apiKey"]; !hasKey {
+			opts["apiKey"] = key
+		}
+	}
+	return cfg
 }

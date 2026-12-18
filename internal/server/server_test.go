@@ -140,4 +140,18 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Child Fork") {
 		t.Fatalf("session fork failed: %d %s", resp.StatusCode, string(raw))
 	}
+
+	// 4. Integration connect key activates provider models
+	resp, raw = doReq(http.MethodGet, "/api/integration", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "anthropic") || !strings.Contains(string(raw), "openai") {
+		t.Fatalf("/api/integration should list popular & catalog providers: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, _ = doReq(http.MethodPost, "/api/integration/anthropic/connect/key", map[string]any{"key": "sk-ant-test"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("integration connect key failed: %d", resp.StatusCode)
+	}
+	resp, raw = doReq(http.MethodGet, "/api/model?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"providerID":"anthropic"`) {
+		t.Fatalf("expected anthropic models active after connect/key; got: %s", string(raw))
+	}
 }

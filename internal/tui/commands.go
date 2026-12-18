@@ -53,10 +53,20 @@ type worktreeEntry struct {
 	Strategy  string `json:"strategy,omitempty"`
 }
 
+type integrationConn struct {
+	Type   string `json:"type"`
+	Name   string `json:"name,omitempty"`
+	ID     string `json:"id,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Active bool   `json:"active,omitempty"`
+}
+
 type integrationEntry struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Methods []string `json:"methods"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Category    string            `json:"category,omitempty"`
+	Env         []string          `json:"env,omitempty"`
+	Connections []integrationConn `json:"connections,omitempty"`
 }
 
 type acItem struct {

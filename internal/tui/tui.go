@@ -136,8 +136,9 @@ type tuiModel struct {
 	filterInput  textinput.Model
 	overlayIndex int
 	prevTheme    string
-	infoModal    infoDialogState
-	connectInteg string
+	infoModal        infoDialogState
+	connectInteg     string
+	connectPromptKey bool
 
 	acMode  acMode
 	acItems []acItem
@@ -1130,12 +1131,50 @@ func (m *tuiModel) openOverlay(mode overlayMode) {
 		m.prevTheme = m.themeName
 	}
 	m.filterInput.SetValue("")
-	if mode == overlayConnect && m.connectInteg != "" {
-		m.filterInput.Placeholder = "Enter API key for " + m.connectInteg + " and press Enter..."
+	m.filterInput.EchoMode = textinput.EchoNormal
+	m.filterInput.Prompt = "> "
+	if mode == overlayConnect && m.connectPromptKey && m.connectInteg != "" {
+		m.filterInput.EchoMode = textinput.EchoPassword
+		m.filterInput.Prompt = "Key> "
+		m.filterInput.Placeholder = "Paste API key for " + m.connectInteg + " and press Enter..."
 	} else {
 		m.filterInput.Placeholder = "Type to filter..."
 	}
 	m.filterInput.Focus()
+}
+
+func (m *tuiModel) effectiveIntegrations() []integrationEntry {
+	if len(m.integrations) > 0 {
+		return m.integrations
+	}
+	specs := models.AllIntegrations()
+	out := make([]integrationEntry, 0, len(specs))
+	for _, sp := range specs {
+		var conns []integrationConn
+		for _, e := range sp.EnvVars {
+			if os.Getenv(e) != "" {
+				conns = append(conns, integrationConn{Type: "env", Name: e})
+			}
+		}
+		out = append(out, integrationEntry{
+			ID:          sp.ID,
+			Name:        sp.Name,
+			Category:    sp.Category,
+			Env:         sp.EnvVars,
+			Connections: conns,
+		})
+	}
+	return out
+}
+
+func (m *tuiModel) findIntegration(id string) *integrationEntry {
+	for _, ig := range m.effectiveIntegrations() {
+		if ig.ID == id {
+			c := ig
+			return &c
+		}
+	}
+	return nil
 }
 
 type overlayItem struct {
@@ -1215,15 +1254,52 @@ func (m *tuiModel) overlayItems() []overlayItem {
 		}
 	case overlayConnect:
 		if m.connectInteg != "" {
-			items = append(items, overlayItem{Label: "Save API key for " + m.connectInteg, Hint: "Enter", Value: m.connectInteg})
+			ig := m.findIntegration(m.connectInteg)
+			if m.connectPromptKey {
+				envHint := m.connectInteg
+				if ig != nil && len(ig.Env) > 0 {
+					envHint = strings.Join(ig.Env, " / ")
+				}
+				items = append(items, overlayItem{Label: "Submit API key and connect", Hint: envHint, Value: "__submit__"})
+				items = append(items, overlayItem{Label: "<- Back to providers", Value: "__back__"})
+			} else {
+				items = append(items, overlayItem{Label: "+ Add API key", Hint: "stored in opencode.db", Value: "__add__"})
+				if ig != nil {
+					for _, conn := range ig.Connections {
+						if conn.Type == "env" {
+							items = append(items, overlayItem{Label: "✓ Env: " + conn.Name, Hint: "active via env", Value: "__env__"})
+						} else {
+							prefix := "○ "
+							hint := "Enter to activate"
+							if conn.Active {
+								prefix = "✓ "
+								hint = "active"
+							}
+							lbl := conn.Label
+							if lbl == "" {
+								lbl = conn.ID
+							}
+							items = append(items, overlayItem{Label: prefix + lbl, Hint: hint, Value: "act:" + conn.ID})
+							items = append(items, overlayItem{Label: "✕ Remove: " + lbl, Hint: "delete", Value: "del:" + conn.ID})
+						}
+					}
+				}
+				items = append(items, overlayItem{Label: "<- Back to providers", Value: "__back__"})
+			}
 		} else {
-			for _, ig := range m.integrations {
+			for _, ig := range m.effectiveIntegrations() {
 				lbl := ig.Name
 				if lbl == "" {
 					lbl = ig.ID
 				}
-				if q == "" || strings.Contains(strings.ToLower(lbl+" "+ig.ID), q) {
-					items = append(items, overlayItem{Label: lbl, Hint: ig.ID, Value: ig.ID})
+				hint := ig.Category
+				if len(ig.Connections) > 0 {
+					hint = fmt.Sprintf("✓ connected (%d)", len(ig.Connections))
+				} else if len(ig.Env) > 0 {
+					hint = ig.Category + " • " + ig.Env[0]
+				}
+				if q == "" || strings.Contains(strings.ToLower(lbl+" "+ig.ID+" "+hint), q) {
+					items = append(items, overlayItem{Label: lbl, Hint: hint, Value: ig.ID})
 				}
 			}
 		}
@@ -1279,6 +1355,9 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			m.applyTheme(m.prevTheme)
 		}
 		m.connectInteg = ""
+		m.connectPromptKey = false
+		m.filterInput.EchoMode = textinput.EchoNormal
+		m.filterInput.Prompt = "> "
 		m.overlay = overlayNone
 		m.input.Focus()
 		return nil
@@ -1299,14 +1378,25 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		}
 		return nil
 	case "enter":
-		if m.overlay == overlayConnect && m.connectInteg != "" {
+		if m.overlay == overlayConnect && m.connectPromptKey && m.connectInteg != "" {
 			key := strings.TrimSpace(m.filterInput.Value())
+			if len(items) > 0 && m.overlayIndex < len(items) && items[m.overlayIndex].Value == "__back__" && key == "" {
+				m.connectInteg = ""
+				m.connectPromptKey = false
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			}
 			integ := m.connectInteg
 			m.connectInteg = ""
+			m.connectPromptKey = false
+			m.filterInput.EchoMode = textinput.EchoNormal
+			m.filterInput.Prompt = "> "
 			m.overlay = overlayNone
 			m.input.Focus()
 			if key != "" {
 				*cmds = append(*cmds, m.saveCredentialCmd(integ, key))
+			} else {
+				*cmds = append(*cmds, m.setToast("API key cancelled (empty)"))
 			}
 			return tea.Batch(*cmds...)
 		}
@@ -1356,9 +1446,33 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.openOverlay(overlaySettings)
 			}
 		case overlayConnect:
-			m.connectInteg = sel.Value
-			m.openOverlay(overlayConnect)
-			return textinput.Blink
+			if m.connectInteg == "" {
+				m.connectInteg = sel.Value
+				ig := m.findIntegration(sel.Value)
+				m.connectPromptKey = ig == nil || len(ig.Connections) == 0
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			}
+			switch {
+			case sel.Value == "__back__":
+				m.connectInteg = ""
+				m.connectPromptKey = false
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			case sel.Value == "__add__":
+				m.connectPromptKey = true
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			case sel.Value == "__env__":
+				m.connectInteg = ""
+				*cmds = append(*cmds, m.setToast("Connected via environment variable"))
+			case strings.HasPrefix(sel.Value, "act:"):
+				m.connectInteg = ""
+				*cmds = append(*cmds, m.activateCredentialCmd(strings.TrimPrefix(sel.Value, "act:")))
+			case strings.HasPrefix(sel.Value, "del:"):
+				m.connectInteg = ""
+				*cmds = append(*cmds, m.deleteCredentialCmd(strings.TrimPrefix(sel.Value, "del:")))
+			}
 		case overlaySkills:
 			m.input.SetValue("Use skill @" + sel.Value + ": ")
 			m.input.CursorEnd()

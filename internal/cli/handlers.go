@@ -1476,9 +1476,8 @@ func handleMCPAuth(ctx *ParsedContext) int {
 		_, _ = ep.PostJSON("/api/credential", map[string]any{
 			"id":            "mcp-" + name,
 			"integrationID": "mcp:" + name,
-			"kind":          "oauth",
 			"label":         name,
-			"secret":        map[string]any{"status": "authenticated", "server": name},
+			"value":         map[string]any{"type": "oauth", "status": "authenticated", "server": name},
 			"active":        true,
 		})
 		fmt.Printf("Authenticated MCP server %s\n", name)

@@ -82,12 +82,8 @@ func (m *tuiModel) loadExtrasCmd() tea.Cmd {
 			_ = resp.Body.Close()
 		}
 		if resp, err := m.opts.Endpoint.Do(http.MethodGet, "/api/integration?directory="+url.QueryEscape(dir), nil, nil); err == nil {
-			var res struct {
-				Data []integrationEntry `json:"data"`
-			}
-			_ = json.NewDecoder(resp.Body).Decode(&res)
+			_ = json.NewDecoder(resp.Body).Decode(&out.Integrations)
 			_ = resp.Body.Close()
-			out.Integrations = res.Data
 		}
 		if resp, err := m.opts.Endpoint.Do(http.MethodGet, "/api/fs/find?q=&directory="+url.QueryEscape(dir), nil, nil); err == nil {
 			_ = json.NewDecoder(resp.Body).Decode(&out.Files)
@@ -241,19 +237,40 @@ func (m *tuiModel) createWorktreeCmd() tea.Cmd {
 
 func (m *tuiModel) saveCredentialCmd(integID, key string) tea.Cmd {
 	return func() tea.Msg {
-		resp, err := m.opts.Endpoint.PostJSON("/api/credential", map[string]any{
-			"id":            db.NewID("cred"),
-			"integrationID": integID,
-			"kind":          "api",
-			"label":         integID,
-			"secret":        map[string]any{"key": key},
-			"active":        true,
+		resp, err := m.opts.Endpoint.PostJSON("/api/integration/"+url.PathEscape(integID)+"/connect/key", map[string]any{
+			"key":   key,
+			"label": integID,
 		})
 		if err != nil {
 			return actionResultMsg{Err: err.Error()}
 		}
 		_ = resp.Body.Close()
-		return actionResultMsg{Toast: "Connected " + integID, Reload: true}
+		if resp.StatusCode >= 400 {
+			return actionResultMsg{Err: fmt.Sprintf("Failed to save key: HTTP %d", resp.StatusCode)}
+		}
+		return actionResultMsg{Toast: "Connected " + integID + " (models activated)", Reload: true}
+	}
+}
+
+func (m *tuiModel) activateCredentialCmd(credID string) tea.Cmd {
+	return func() tea.Msg {
+		resp, err := m.opts.Endpoint.PostJSON("/api/credential/"+url.PathEscape(credID)+"/activate", map[string]any{})
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		return actionResultMsg{Toast: "Switched active account", Reload: true}
+	}
+}
+
+func (m *tuiModel) deleteCredentialCmd(credID string) tea.Cmd {
+	return func() tea.Msg {
+		resp, err := m.opts.Endpoint.Do(http.MethodDelete, "/api/credential/"+url.PathEscape(credID), nil, nil)
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		return actionResultMsg{Toast: "Disconnected credential", Reload: true}
 	}
 }
 
