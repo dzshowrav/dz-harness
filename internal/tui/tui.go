@@ -129,7 +129,7 @@ type tuiModel struct {
 	sessions []db.SessionInfo
 
 	viewport viewport.Model
-	input    textinput.Model
+	input    promptEditor
 	spin     spinner.Model
 
 	overlay      overlayMode
@@ -200,13 +200,8 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	pal := paletteForTheme(themeName)
 
-	ti := textinput.New()
-	ti.Placeholder = "Ask anything... (/ for commands, Tab to switch agent)"
+	ti := newPromptEditor("Ask anything... (/ commands, @ files, ! shell)")
 	ti.Focus()
-	ti.CharLimit = 8192
-	ti.Prompt = ""
-	ti.TextStyle = lipgloss.NewStyle().Foreground(pal.Text)
-	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(pal.TextMuted)
 
 	fiInput := textinput.New()
 	fiInput.Placeholder = "Type to filter..."
@@ -698,6 +693,21 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+		// Multi-rune text commits (e.g. Android Termux keyboard words or bracketed paste)
+		// must always insert literally into the prompt instead of matching hotkey names.
+		if msg.Type == tea.KeyRunes && !msg.Alt && len(msg.Runes) > 1 {
+			prevVal := m.input.Value()
+			prevH := m.promptBoxHeight()
+			m.input.Update(msg)
+			if m.promptBoxHeight() != prevH {
+				m.resizeLayout()
+			}
+			if m.input.Value() != prevVal {
+				m.acIndex = 0
+			}
+			m.syncAutocomplete()
+			return m, tea.Batch(cmds...)
+		}
 		switch msg.String() {
 		case "ctrl+c":
 			if m.busy && m.sessionID != "" {
@@ -714,24 +724,26 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		case "ctrl+d":
-			return m, tea.Quit
+			if m.input.Value() == "" {
+				return m, tea.Quit
+			}
 		case "esc":
 			if m.shellMode {
 				m.shellMode = false
-				m.input.Placeholder = "Ask anything... (/ for commands, @ files, ! shell)"
+				m.input.placeholder = "Ask anything... (/ commands, @ files, ! shell)"
 				return m, nil
 			}
 		case "?":
-			if strings.TrimSpace(m.input.Value()) == "" {
+			if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && !msg.Alt && strings.TrimSpace(m.input.Value()) == "" {
 				m.infoModal = infoDialogState{Title: "Help", Body: buildHelpModalBody(), Footer: "Esc / Enter close"}
 				m.overlay = overlayInfo
 				return m, nil
 			}
 		case "!":
-			if !m.shellMode && strings.TrimSpace(m.input.Value()) == "" {
+			if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && !msg.Alt && !m.shellMode && strings.TrimSpace(m.input.Value()) == "" {
 				m.shellMode = true
 				m.input.SetValue("")
-				m.input.Placeholder = "Run a command... (Esc to return to prompt)"
+				m.input.placeholder = "Run a command... (Esc to return to prompt)"
 				return m, nil
 			}
 		case "tab":
@@ -758,19 +770,28 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resizeLayout()
 			m.refreshViewport()
 			return m, nil
-		case "pgup", "ctrl+u":
+		case "pgup":
 			m.viewport.PageUp()
 			return m, nil
+		case "ctrl+u":
+			if m.input.Value() == "" {
+				m.viewport.PageUp()
+				return m, nil
+			}
 		case "pgdown":
 			m.viewport.PageDown()
 			return m, nil
 		case "enter":
+			if msg.Alt {
+				break
+			}
 			val := strings.TrimSpace(m.input.Value())
 			if val == "" {
 				return m, nil
 			}
 			m.input.SetValue("")
 			m.acMode = acNone
+			m.resizeLayout()
 			if m.shellMode {
 				cmds = append(cmds, m.runShellCmd(val))
 				return m, tea.Batch(cmds...)
@@ -786,9 +807,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 		prevVal := m.input.Value()
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		cmds = append(cmds, cmd)
+		prevH := m.promptBoxHeight()
+		m.input.Update(msg)
+		if m.promptBoxHeight() != prevH {
+			m.resizeLayout()
+		}
 		if m.input.Value() != prevVal {
 			m.acIndex = 0
 		}
@@ -945,18 +968,19 @@ func (m *tuiModel) syncAutocomplete() {
 		}
 		return
 	}
-	// Trigger @ mention on trailing token starting with '@'
+	// Trigger @ mention on trailing token starting with '@' (rune-indexed for UTF-8 safety)
+	rs := []rune(val)
 	pos := m.input.Position()
-	if pos > len(val) {
-		pos = len(val)
+	if pos > len(rs) {
+		pos = len(rs)
 	}
-	before := val[:pos]
-	atIdx := strings.LastIndex(before, "@")
-	if atIdx >= 0 && (atIdx == 0 || before[atIdx-1] == ' ' || before[atIdx-1] == '\n') {
-		frag := before[atIdx:]
+	before := string(rs[:pos])
+	atByteIdx := strings.LastIndex(before, "@")
+	if atByteIdx >= 0 && (atByteIdx == 0 || before[atByteIdx-1] == ' ' || before[atByteIdx-1] == '\n') {
+		frag := before[atByteIdx:]
 		if !strings.ContainsAny(frag, " \t\n") {
 			m.acMode = acMention
-			m.acStart = atIdx
+			m.acStart = len([]rune(before[:atByteIdx]))
 			m.acItems = filterMentionItems(frag, m.files, m.agents, m.skills)
 			if m.acIndex >= len(m.acItems) {
 				m.acIndex = 0
@@ -977,23 +1001,30 @@ func (m *tuiModel) applyAutocomplete(it acItem, addSpace bool) {
 		m.input.SetValue(txt)
 		m.input.CursorEnd()
 		m.acMode = acNone
+		m.resizeLayout()
 		return
 	}
 	if m.acMode == acMention {
-		val := m.input.Value()
+		rs := []rune(m.input.Value())
 		pos := m.input.Position()
-		if pos > len(val) {
-			pos = len(val)
+		if pos > len(rs) {
+			pos = len(rs)
 		}
-		before := val[:m.acStart]
-		after := val[pos:]
+		start := m.acStart
+		if start > pos {
+			start = pos
+		}
 		rep := "@" + it.Value
 		if addSpace {
 			rep += " "
 		}
+		repRunes := []rune(rep)
+		before := string(rs[:start])
+		after := string(rs[pos:])
 		m.input.SetValue(before + rep + after)
-		m.input.SetCursor(len(before) + len(rep))
+		m.input.SetCursor(start + len(repRunes))
 		m.acMode = acNone
+		m.resizeLayout()
 	}
 }
 
@@ -1522,6 +1553,14 @@ func (m *tuiModel) mainPaneWidth() int {
 	return m.width - 2
 }
 
+func (m *tuiModel) promptBoxHeight() int {
+	topPad := 0
+	if m.height >= 28 {
+		topPad = 1
+	}
+	return topPad + m.input.visibleHeight() + 2 // +1 meta row, +1 bottom shadow lip
+}
+
 func (m *tuiModel) resizeLayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
@@ -1530,7 +1569,32 @@ func (m *tuiModel) resizeLayout() {
 	if mainW < 24 {
 		mainW = 24
 	}
-	vpH := m.height - 8
+	// Reserve 2 cols left (bar+space) and 1 col right padding inside promptBox.
+	inW := mainW - 4
+	if inW < 16 {
+		inW = 16
+	}
+	m.input.width = inW
+	if m.height < 24 {
+		m.input.maxLines = 3
+	} else if m.height < 32 {
+		m.input.maxLines = 4
+	} else {
+		m.input.maxLines = 6
+	}
+	if !m.shellMode {
+		if inW < 48 {
+			m.input.placeholder = "Ask anything..."
+		} else {
+			m.input.placeholder = "Ask anything... (/ commands, @ files, ! shell)"
+		}
+	}
+	modalW := minInt(70, maxInt(34, m.width-4))
+	m.filterInput.Width = maxInt(16, modalW-10)
+
+	const headerH = 2
+	const footerH = 1
+	vpH := m.height - headerH - m.promptBoxHeight() - footerH
 	if vpH < 4 {
 		vpH = 4
 	}
@@ -1541,11 +1605,6 @@ func (m *tuiModel) resizeLayout() {
 		m.viewport.Width = mainW
 		m.viewport.Height = vpH
 	}
-	inW := mainW - 6
-	if inW < 16 {
-		inW = 16
-	}
-	m.input.Width = inW
 }
 
 func (m *tuiModel) refreshViewport() {
@@ -1766,48 +1825,7 @@ func (m *tuiModel) View() string {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, body, " ", sb)
 	}
 
-	pillLabel := strings.ToUpper(m.agentName)
-	pillBg := m.agentColor()
-	borderClr := m.agentColor()
-	if m.shellMode {
-		pillLabel = "SHELL"
-		pillBg = m.pal.Warning
-		borderClr = m.pal.Warning
-	}
-	agPill := lipgloss.NewStyle().
-		Bold(true).
-		Foreground(m.pal.Bg).
-		Background(pillBg).
-		Padding(0, 1).
-		Render(pillLabel)
-
-	modPill := lipgloss.NewStyle().
-		Foreground(m.pal.Secondary).
-		Render(m.modelRef)
-
-	var statusTags []string
-	if m.thinking {
-		statusTags = append(statusTags, lipgloss.NewStyle().Foreground(m.pal.Purple).Render("• thinking"))
-	}
-	if m.opts.Auto {
-		statusTags = append(statusTags, lipgloss.NewStyle().Foreground(m.pal.Warning).Render("• auto"))
-	}
-	extraTag := ""
-	if len(statusTags) > 0 {
-		extraTag = "  " + strings.Join(statusTags, " ")
-	}
-
-	promptBox := lipgloss.NewStyle().
-		BorderStyle(lipgloss.ThickBorder()).
-		BorderLeft(true).
-		BorderTop(true).
-		BorderBottom(true).
-		BorderRight(false).
-		BorderForeground(borderClr).
-		Background(m.pal.BgElement).
-		Padding(0, 1).
-		Width(mainW - 2).
-		Render(m.input.View() + "\n" + agPill + " " + modPill + extraTag)
+	promptBox := m.renderPromptBox(mainW)
 
 	footerText := "Tab agent  ! shell  / commands  @ mention  Ctrl+M model  Ctrl+S session  Ctrl+T theme"
 	if m.toastText != "" {
@@ -1998,11 +2016,91 @@ func (m *tuiModel) renderOverlay() string {
 func (m *tuiModel) applyTheme(name string) {
 	m.themeName = name
 	m.pal = paletteForTheme(name)
-	m.input.TextStyle = lipgloss.NewStyle().Foreground(m.pal.Text)
-	m.input.PlaceholderStyle = lipgloss.NewStyle().Foreground(m.pal.TextMuted)
 	m.filterInput.PromptStyle = lipgloss.NewStyle().Foreground(m.pal.Primary).Bold(true)
 	m.filterInput.TextStyle = lipgloss.NewStyle().Foreground(m.pal.Text)
 	m.spin.Style = lipgloss.NewStyle().Foreground(m.pal.Primary)
+}
+
+// renderPromptBox renders OpenCode's left-accented, seamless BgElement multi-line prompt frame.
+func (m *tuiModel) renderPromptBox(mainW int) string {
+	if mainW < 24 {
+		mainW = 24
+	}
+	innerW := mainW - 1 // 1 col reserved for left accent bar '┃'
+	textW := innerW - 3 // 2 left pad spaces + 1 right pad space
+	if textW < 10 {
+		textW = 10
+	}
+	m.input.width = textW
+
+	accent := m.agentColor()
+	pillLabel := strings.ToUpper(m.agentName)
+	if m.shellMode {
+		accent = m.pal.Warning
+		pillLabel = "SHELL"
+	}
+
+	bar := lipgloss.NewStyle().Foreground(accent).Render("┃")
+	padBg := lipgloss.NewStyle().Background(m.pal.BgElement)
+
+	var rows []string
+	if m.height >= 28 {
+		rows = append(rows, bar+padBg.Render(strings.Repeat(" ", innerW)))
+	}
+	for _, ln := range m.input.renderLines(m.pal, accent) {
+		rows = append(rows, bar+padBg.Render("  ")+ln+padBg.Render(" "))
+	}
+
+	// Build metadata row (Agent badge + Model + Provider + tags + optional right dir:branch) entirely on BgElement.
+	agPill := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(m.pal.Bg).
+		Background(accent).
+		Padding(0, 1).
+		Render(pillLabel)
+
+	modelID, provID := m.modelRef, ""
+	if p, id, ok := strings.Cut(m.modelRef, "/"); ok {
+		provID, modelID = p, id
+	}
+	metaLeft := agPill + padBg.Render("  ") +
+		lipgloss.NewStyle().Foreground(m.pal.Text).Background(m.pal.BgElement).Render(modelID)
+	if provID != "" && innerW >= 42 {
+		metaLeft += padBg.Render(" ") +
+			lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render(provID)
+	}
+	if m.thinking && innerW >= 54 {
+		metaLeft += padBg.Render("  ") +
+			lipgloss.NewStyle().Foreground(m.pal.Purple).Background(m.pal.BgElement).Render("• thinking")
+	}
+	if m.opts.Auto && innerW >= 54 {
+		metaLeft += padBg.Render("  ") +
+			lipgloss.NewStyle().Foreground(m.pal.Warning).Background(m.pal.BgElement).Render("• auto")
+	}
+
+	metaRight := ""
+	if innerW >= 62 {
+		dirInfo := filepath.Base(m.dir)
+		if m.branch != "" {
+			dirInfo += ":" + m.branch
+		}
+		dirInfo = truncateStr(dirInfo, maxInt(8, innerW/3))
+		if lipgloss.Width(metaLeft)+lipgloss.Width(dirInfo)+4 <= innerW-3 {
+			metaRight = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render(dirInfo)
+		}
+	}
+	gap := (innerW - 3) - lipgloss.Width(metaLeft) - lipgloss.Width(metaRight)
+	if gap < 0 {
+		gap = 0
+	}
+	metaRow := bar + padBg.Render("  ") + metaLeft + padBg.Render(strings.Repeat(" ", gap)) + metaRight + padBg.Render(" ")
+	rows = append(rows, metaRow)
+
+	// Subtle OpenCode lower half-block lip matching Border(["left"]) + bottom shadow edge.
+	lip := lipgloss.NewStyle().Foreground(accent).Render("╹") +
+		lipgloss.NewStyle().Foreground(m.pal.BgElement).Render(strings.Repeat("▀", innerW))
+	rows = append(rows, lip)
+	return strings.Join(rows, "\n")
 }
 
 func (m *tuiModel) saveCLISetting(key string, val any) {

@@ -15,7 +15,7 @@ import (
 
 func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 	pal := defaultPalette()
-	ti := textinput.New()
+	ti := newPromptEditor("Ask anything...")
 	fi := textinput.New()
 	m := &tuiModel{
 		ctx:         context.Background(),
@@ -160,7 +160,7 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 }
 
 func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
-	ti := textinput.New()
+	ti := newPromptEditor("Ask anything...")
 	ti.Focus()
 	m := &tuiModel{
 		ctx:         context.Background(),
@@ -230,5 +230,82 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 	palView := m.View()
 	if !strings.Contains(palView, "of 31)") || !strings.Contains(palView, "1/31") {
 		t.Fatalf("expected command palette to show all 31 commands counter; got:\n%s", palView)
+	}
+}
+
+func TestPromptEditorAndBoxLayout(t *testing.T) {
+	m := &tuiModel{
+		ctx:         context.Background(),
+		dir:         "/tmp/demo-repo",
+		pal:         defaultPalette(),
+		agentName:   "build",
+		modelRef:    "opencode/big-pickle",
+		branch:      "main",
+		input:       newPromptEditor("Ask anything..."),
+		filterInput: textinput.New(),
+		spin:        spinner.New(),
+	}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// 1. Android Gboard / multi-rune commits like "right", "tab", "enter" must insert literally
+	msgText := "hello this is a long test message typing inside the input box right now"
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(msgText)})
+	if m.input.Value() != msgText {
+		t.Fatalf("expected literal prompt text %q, got %q", msgText, m.input.Value())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("tab")})
+	if !strings.HasSuffix(m.input.Value(), "right nowtab") || m.agentName != "build" {
+		t.Fatalf("expected multi-rune 'tab' to insert literally without switching agent; val=%q agent=%q", m.input.Value(), m.agentName)
+	}
+
+	// 2. Prompt box wraps across lines, uses OpenCode '┃' + '╹▀▀' frame, and exact screen height
+	view := m.View()
+	if strings.Contains(view, "┏") || strings.Contains(view, "┗") {
+		t.Fatalf("expected open-ended thick top/bottom border removed from promptBox")
+	}
+	if !strings.Contains(view, "┃") || !strings.Contains(view, "╹▀") || !strings.Contains(view, "BUILD") || !strings.Contains(view, "big-pickle") {
+		t.Fatalf("expected OpenCode-style left-accented promptBox; got:\n%s", view)
+	}
+	if gotH := strings.Count(view, "\n") + 1; gotH != 24 {
+		t.Fatalf("expected exact 24-row frame height with no dead bottom row, got %d", gotH)
+	}
+
+	// 3. Alt+Enter inserts newline and grows promptBox dynamically while staying 24 rows
+	m.input.SetValue("line1")
+	m.input.CursorEnd()
+	m.resizeLayout()
+	h1 := m.promptBoxHeight()
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("line2")})
+	if m.input.Value() != "line1\nline2" || m.promptBoxHeight() != h1+1 {
+		t.Fatalf("expected newline via Alt+Enter and dynamic prompt growth; val=%q h1=%d h2=%d", m.input.Value(), h1, m.promptBoxHeight())
+	}
+	if gotH := strings.Count(m.View(), "\n") + 1; gotH != 24 {
+		t.Fatalf("expected exact 24-row frame height after newline, got %d", gotH)
+	}
+
+	// 4. UTF-8 rune-safe @ mention replacement
+	m.files = []string{"main.go"}
+	m.input.SetValue("dekho 🚀 @ma")
+	m.input.CursorEnd()
+	m.syncAutocomplete()
+	if m.acMode != acMention || len(m.acItems) != 1 {
+		t.Fatalf("expected @ma mention match after UTF-8 emoji")
+	}
+	m.applyAutocomplete(m.acItems[0], true)
+	if m.input.Value() != "dekho 🚀 @main.go " {
+		t.Fatalf("unexpected UTF-8 mention output: %q", m.input.Value())
+	}
+
+	// 5. Ctrl+U clears line when non-empty, Ctrl+D deletes forward instead of quitting
+	m.input.SetValue("abc")
+	m.input.SetCursor(1)
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if m.input.Value() != "ac" {
+		t.Fatalf("expected Ctrl+D to delete forward char, got %q", m.input.Value())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	if m.input.Value() != "c" {
+		t.Fatalf("expected Ctrl+U to delete to line start, got %q", m.input.Value())
 	}
 }
