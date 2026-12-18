@@ -1592,9 +1592,8 @@ func (m *tuiModel) resizeLayout() {
 	modalW := minInt(70, maxInt(34, m.width-4))
 	m.filterInput.Width = maxInt(16, modalW-10)
 
-	const headerH = 2
 	const footerH = 1
-	vpH := m.height - headerH - m.promptBoxHeight() - footerH
+	vpH := m.height - m.promptBoxHeight() - footerH
 	if vpH < 4 {
 		vpH = 4
 	}
@@ -1774,39 +1773,6 @@ func (m *tuiModel) View() string {
 		totalW = 24
 	}
 
-	title := m.sesTitle
-	if title == "" {
-		title = "New session"
-	}
-	dirLabel := filepath.Base(m.dir)
-	if m.branch != "" {
-		dirLabel += " (" + m.branch + ")"
-	}
-	innerW := totalW - 2
-	if innerW < 20 {
-		innerW = 20
-	}
-	brandBadge := lipgloss.NewStyle().Bold(true).Foreground(m.pal.Bg).Background(m.pal.Primary).Padding(0, 1).Render(version.Brand)
-	dirLabel = truncateStr(dirLabel, maxInt(8, innerW/3))
-	hdrRight := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(dirLabel)
-	availTitle := innerW - lipgloss.Width(brandBadge) - lipgloss.Width(hdrRight) - 2
-	if availTitle < 4 {
-		availTitle = 4
-	}
-	hdrLeft := brandBadge + " " + lipgloss.NewStyle().Bold(true).Foreground(m.pal.Text).Render(truncateStr(title, availTitle))
-	gap := innerW - lipgloss.Width(hdrLeft) - lipgloss.Width(hdrRight)
-	if gap < 1 {
-		gap = 1
-	}
-	header := lipgloss.NewStyle().
-		Background(m.pal.BgPanel).
-		BorderStyle(lipgloss.NormalBorder()).
-		BorderBottom(true).
-		BorderForeground(m.pal.Border).
-		Width(totalW).
-		Padding(0, 1).
-		Render(hdrLeft + strings.Repeat(" ", gap) + hdrRight)
-
 	vpView := m.viewport.View()
 	if m.acMode != acNone && m.overlay == overlayNone {
 		acPopup := renderAutocompletePopup(mainW, m.viewport.Height, m.pal, m.acMode, m.acItems, m.acIndex)
@@ -1835,7 +1801,7 @@ func (m *tuiModel) View() string {
 			Bold(true).
 			Padding(0, 1).
 			Render("✓ " + truncateStr(m.toastText, totalW-4))
-		screen := lipgloss.JoinVertical(lipgloss.Left, header, body, promptBox, footer)
+		screen := lipgloss.JoinVertical(lipgloss.Left, body, promptBox, footer)
 		if m.overlay != overlayNone {
 			modal := m.renderOverlay()
 			return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal,
@@ -1851,7 +1817,7 @@ func (m *tuiModel) View() string {
 	)
 	footer := lipgloss.NewStyle().Padding(0, 1).Render(footerLeft)
 
-	screen := lipgloss.JoinVertical(lipgloss.Left, header, body, promptBox, footer)
+	screen := lipgloss.JoinVertical(lipgloss.Left, body, promptBox, footer)
 
 	if m.overlay != overlayNone {
 		modal := m.renderOverlay()
