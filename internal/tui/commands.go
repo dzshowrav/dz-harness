@@ -191,9 +191,6 @@ func filterSlashCommands(query string, custom []commandItem) []acItem {
 		}
 	}
 	res := append(prefixHits, fuzzyHits...)
-	if len(res) > 12 {
-		res = res[:12]
-	}
 	return res
 }
 
@@ -231,22 +228,30 @@ func filterMentionItems(query string, files []string, agents []string, skills []
 		if q == "" || strings.Contains(strings.ToLower(f), q) {
 			out = append(out, acItem{Display: "@" + f, Description: "file", Hint: "file", Value: f})
 		}
-		if len(out) >= 12 {
+		if len(out) >= 50 {
 			break
 		}
 	}
-	if len(out) > 12 {
-		out = out[:12]
+	if len(out) > 50 {
+		out = out[:50]
 	}
 	return out
 }
 
-func renderAutocompletePopup(w int, pal Palette, mode acMode, items []acItem, selected int) string {
-	innerW := w - 4
-	if innerW < 24 {
-		innerW = 24
+func renderAutocompletePopup(w, maxH int, pal Palette, mode acMode, items []acItem, selected int) string {
+	if w < 28 {
+		w = 28
 	}
-	maxShow := 8
+	// Outer border adds 2 cols; each row's Padding(0, 1) adds 2 cols inside innerW.
+	innerW := w - 2
+	rowW := innerW - 2
+	if rowW < 20 {
+		rowW = 20
+	}
+	maxShow := maxH - 4
+	if maxShow < 1 {
+		maxShow = 1
+	}
 	if len(items) == 0 {
 		emptyMsg := "No matching commands"
 		if mode == acMention {
@@ -257,7 +262,7 @@ func renderAutocompletePopup(w int, pal Palette, mode acMode, items []acItem, se
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(pal.Border).
 			Background(pal.BgPanel).
-			Width(w - 2).
+			Width(innerW).
 			Render(body)
 	}
 	if selected < 0 {
@@ -271,28 +276,39 @@ func renderAutocompletePopup(w int, pal Palette, mode acMode, items []acItem, se
 		start = selected - maxShow + 1
 	}
 	end := minInt(len(items), start+maxShow)
+	if end-start < maxShow && start > 0 {
+		start = maxInt(0, end-maxShow)
+	}
 
-	nameColW := 16
-	if innerW < 45 {
-		nameColW = 12
+	nameColW := 13
+	if rowW < 42 {
+		nameColW = 11
 	}
 
 	var rows []string
 	for i := start; i < end; i++ {
 		it := items[i]
 		nameTxt := truncateStr(it.Display, nameColW)
-		paddedName := nameTxt + strings.Repeat(" ", maxInt(1, nameColW-len(nameTxt)+1))
+		paddedName := nameTxt + strings.Repeat(" ", maxInt(1, nameColW-lipgloss.Width(nameTxt)+1))
+		hintTxt := it.Hint
 		hintW := 0
-		if it.Hint != "" {
-			hintW = len(it.Hint) + 2
+		if hintTxt != "" {
+			if rowW < 36 {
+				hintTxt = ""
+			} else {
+				hintW = lipgloss.Width(hintTxt) + 1
+			}
 		}
-		descAvail := innerW - len(paddedName) - hintW - 2
+		descAvail := rowW - lipgloss.Width(paddedName) - hintW
 		descTxt := ""
 		if descAvail > 4 {
 			descTxt = truncateStr(it.Description, descAvail)
 		}
-		gap := maxInt(1, innerW-len(paddedName)-len(descTxt)-hintW-2)
-		rowContent := paddedName + descTxt + strings.Repeat(" ", gap) + it.Hint
+		gap := rowW - lipgloss.Width(paddedName) - lipgloss.Width(descTxt) - lipgloss.Width(hintTxt)
+		if gap < 0 {
+			gap = 0
+		}
+		rowContent := paddedName + descTxt + strings.Repeat(" ", gap) + hintTxt
 
 		if i == selected {
 			rows = append(rows, lipgloss.NewStyle().
@@ -301,12 +317,12 @@ func renderAutocompletePopup(w int, pal Palette, mode acMode, items []acItem, se
 				Bold(true).
 				Width(innerW).
 				Padding(0, 1).
-				Render(truncateStr(rowContent, innerW-2)))
+				Render(rowContent))
 		} else {
 			line := lipgloss.NewStyle().Foreground(pal.Primary).Bold(true).Render(paddedName) +
 				lipgloss.NewStyle().Foreground(pal.TextMuted).Render(descTxt+strings.Repeat(" ", gap))
-			if it.Hint != "" {
-				line += lipgloss.NewStyle().Foreground(pal.Secondary).Render(it.Hint)
+			if hintTxt != "" {
+				line += lipgloss.NewStyle().Foreground(pal.Secondary).Render(hintTxt)
 			}
 			rows = append(rows, lipgloss.NewStyle().
 				Background(pal.BgPanel).
@@ -316,19 +332,32 @@ func renderAutocompletePopup(w int, pal Palette, mode acMode, items []acItem, se
 		}
 	}
 
-	hdrText := "Slash Commands"
+	baseTitle := "Slash Commands"
 	if mode == acMention {
-		hdrText = "Mentions (@file / @agent / @skill)"
+		baseTitle = "Mentions (@file / @agent / @skill)"
 	}
-	footerText := fmt.Sprintf("%d/%d  •  ↑↓ move  •  Tab complete  •  Enter run  •  Esc dismiss", selected+1, len(items))
-	header := lipgloss.NewStyle().Foreground(pal.TextMuted).Padding(0, 1).Render(hdrText)
-	footer := lipgloss.NewStyle().Foreground(pal.TextMuted).Padding(0, 1).Render(truncateStr(footerText, innerW-2))
+	var hdrText string
+	if len(items) > maxShow {
+		arrows := ""
+		if start > 0 {
+			arrows += "▲"
+		}
+		if end < len(items) {
+			arrows += "▼"
+		}
+		hdrText = fmt.Sprintf("%s (%d–%d of %d) %s", baseTitle, start+1, end, len(items), arrows)
+	} else {
+		hdrText = fmt.Sprintf("%s (%d)", baseTitle, len(items))
+	}
+	footerText := fmt.Sprintf("%d/%d  •  ↑↓/PgUp/PgDn scroll  •  Tab complete  •  Enter run  •  Esc close", selected+1, len(items))
+	header := lipgloss.NewStyle().Foreground(pal.TextMuted).Width(innerW).Padding(0, 1).Render(truncateStr(hdrText, rowW))
+	footer := lipgloss.NewStyle().Foreground(pal.TextMuted).Width(innerW).Padding(0, 1).Render(truncateStr(footerText, rowW))
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(pal.BorderActive).
 		Background(pal.BgPanel).
-		Width(w - 2).
+		Width(innerW).
 		Render(header + "\n" + strings.Join(rows, "\n") + "\n" + footer)
 }
 

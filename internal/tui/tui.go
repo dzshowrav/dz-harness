@@ -646,6 +646,18 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.acIndex = (m.acIndex + 1) % len(m.acItems)
 				}
 				return m, nil
+			case "pgup", "ctrl+u":
+				if len(m.acItems) > 0 {
+					step := maxInt(1, m.viewport.Height-4)
+					m.acIndex = maxInt(0, m.acIndex-step)
+				}
+				return m, nil
+			case "pgdown":
+				if len(m.acItems) > 0 {
+					step := maxInt(1, m.viewport.Height-4)
+					m.acIndex = minInt(len(m.acItems)-1, m.acIndex+step)
+				}
+				return m, nil
 			case "esc":
 				m.acMode = acNone
 				return m, nil
@@ -773,9 +785,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.submitText(val, &cmds)
 			return m, tea.Batch(cmds...)
 		}
+		prevVal := m.input.Value()
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		cmds = append(cmds, cmd)
+		if m.input.Value() != prevVal {
+			m.acIndex = 0
+		}
 		m.syncAutocomplete()
 
 	case tea.MouseMsg:
@@ -1658,7 +1674,7 @@ func (m *tuiModel) renderHomeScreen(width int) string {
 		Width(minInt(width-4, 62)).
 		Render(
 			lipgloss.NewStyle().Foreground(m.pal.Primary).Bold(true).Render("Quick Shortcuts") + "\n" +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("/") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("         Slash command menu (29 commands)  •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("@") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" files/agents\n") +
+				lipgloss.NewStyle().Foreground(m.pal.Text).Render("/") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(fmt.Sprintf("         Slash command menu (%d commands)  •  ", len(allSlashCommands(m.commands)))) + lipgloss.NewStyle().Foreground(m.pal.Text).Render("@") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" files/agents\n") +
 				lipgloss.NewStyle().Foreground(m.pal.Text).Render("!") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("         Inline shell mode                 •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Tab") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" switch agent\n") +
 				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+M") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Pick model ("+fmt.Sprintf("%d", len(m.models))+" available)   •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+T") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" 34 themes\n") +
 				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+S") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Sessions ("+fmt.Sprintf("%d", len(m.sessions))+" recent)         •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+P") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" palette / ? help"),
@@ -1732,7 +1748,19 @@ func (m *tuiModel) View() string {
 		Padding(0, 1).
 		Render(hdrLeft + strings.Repeat(" ", gap) + hdrRight)
 
-	body := m.viewport.View()
+	vpView := m.viewport.View()
+	if m.acMode != acNone && m.overlay == overlayNone {
+		acPopup := renderAutocompletePopup(mainW, m.viewport.Height, m.pal, m.acMode, m.acItems, m.acIndex)
+		acH := lipgloss.Height(acPopup)
+		vpLines := strings.Split(vpView, "\n")
+		if acH < len(vpLines) {
+			vpLines = vpLines[:len(vpLines)-acH]
+			vpView = strings.Join(vpLines, "\n") + "\n" + acPopup
+		} else {
+			vpView = acPopup
+		}
+	}
+	body := vpView
 	if m.sidebar && !m.opts.Mini && m.width >= 104 {
 		sb := m.renderSidebar(30, m.viewport.Height)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, body, " ", sb)
@@ -1780,18 +1808,6 @@ func (m *tuiModel) View() string {
 		Padding(0, 1).
 		Width(mainW - 2).
 		Render(m.input.View() + "\n" + agPill + " " + modPill + extraTag)
-
-	if m.acMode != acNone && m.overlay == overlayNone {
-		acPopup := renderAutocompletePopup(mainW, m.pal, m.acMode, m.acItems, m.acIndex)
-		acH := lipgloss.Height(acPopup)
-		bodyLines := strings.Split(body, "\n")
-		if acH < len(bodyLines) {
-			bodyLines = bodyLines[:len(bodyLines)-acH]
-			body = strings.Join(bodyLines, "\n") + "\n" + acPopup
-		} else {
-			body = acPopup
-		}
-	}
 
 	footerText := "Tab agent  ! shell  / commands  @ mention  Ctrl+M model  Ctrl+S session  Ctrl+T theme"
 	if m.toastText != "" {
@@ -1897,19 +1913,31 @@ func (m *tuiModel) renderOverlay() string {
 	rowW := modalW - 6
 
 	items := m.overlayItems()
-	maxShow := 10
+	maxShow := maxInt(4, minInt(16, m.height-10))
 	start := 0
 	if m.overlayIndex >= maxShow {
 		start = m.overlayIndex - maxShow + 1
 	}
 	end := minInt(len(items), start+maxShow)
+	if end-start < maxShow && start > 0 {
+		start = maxInt(0, end-maxShow)
+	}
 
 	var rows []string
+	rowTextW := rowW - 2
 	for i := start; i < end; i++ {
 		it := items[i]
-		line := truncateStr(it.Label, rowW-12)
-		if it.Hint != "" {
-			line += "  " + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(it.Hint)
+		hintTxt := it.Hint
+		hintAvail := 0
+		if hintTxt != "" && rowTextW >= 32 {
+			hintAvail = lipgloss.Width(hintTxt) + 2
+		} else {
+			hintTxt = ""
+		}
+		lbl := truncateStr(it.Label, maxInt(8, rowTextW-hintAvail))
+		gap := rowTextW - lipgloss.Width(lbl) - lipgloss.Width(hintTxt)
+		if gap < 0 {
+			gap = 0
 		}
 		if i == m.overlayIndex {
 			rows = append(rows, lipgloss.NewStyle().
@@ -1918,10 +1946,14 @@ func (m *tuiModel) renderOverlay() string {
 				Bold(true).
 				Width(rowW).
 				Padding(0, 1).
-				Render(truncateStr(it.Label+"  "+it.Hint, rowW-2)))
+				Render(lbl+strings.Repeat(" ", gap)+hintTxt))
 		} else {
+			line := lipgloss.NewStyle().Foreground(m.pal.Text).Render(lbl+strings.Repeat(" ", gap))
+			if hintTxt != "" {
+				line += lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(hintTxt)
+			}
 			rows = append(rows, lipgloss.NewStyle().
-				Foreground(m.pal.Text).
+				Width(rowW).
 				Padding(0, 1).
 				Render(line))
 		}
@@ -1930,11 +1962,29 @@ func (m *tuiModel) renderOverlay() string {
 		rows = append(rows, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Padding(0, 1).Render("No matches"))
 	}
 
-	inner := lipgloss.NewStyle().Foreground(m.pal.Primary).Bold(true).Render(title) + "\n\n" +
+	hdrTitle := title
+	if len(items) > maxShow {
+		arrows := ""
+		if start > 0 {
+			arrows += "▲"
+		}
+		if end < len(items) {
+			arrows += "▼"
+		}
+		hdrTitle = fmt.Sprintf("%s (%d–%d of %d) %s", title, start+1, end, len(items), arrows)
+	} else if len(items) > 0 {
+		hdrTitle = fmt.Sprintf("%s (%d)", title, len(items))
+	}
+	footerHint := "Esc close"
+	if len(items) > 0 {
+		footerHint = fmt.Sprintf("%d/%d  •  ↑↓ move  •  Enter select  •  Esc close", m.overlayIndex+1, len(items))
+	}
+
+	inner := lipgloss.NewStyle().Foreground(m.pal.Primary).Bold(true).Render(truncateStr(hdrTitle, rowW)) + "\n\n" +
 		m.filterInput.View() + "\n" +
 		strings.Repeat("─", rowW) + "\n" +
 		strings.Join(rows, "\n") + "\n\n" +
-		lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("↑↓ move • Enter select • Esc close")
+		lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(footerHint, rowW))
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).

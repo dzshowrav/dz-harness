@@ -158,3 +158,77 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 		t.Fatalf("expected API key prompt for anthropic; state=%q prompt=%v", m.connectInteg, m.connectPromptKey)
 	}
 }
+
+func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
+	ti := textinput.New()
+	ti.Focus()
+	m := &tuiModel{
+		ctx:         context.Background(),
+		dir:         "/tmp/demo-repo",
+		pal:         defaultPalette(),
+		sidebar:     true,
+		agentName:   "build",
+		modelRef:    "opencode/big-pickle",
+		input:       ti,
+		filterInput: textinput.New(),
+		spin:        spinner.New(),
+		commands:    []commandItem{{Name: "deploy", Description: "Deploy app"}},
+	}
+	wantTotal := len(builtinSlashCommands) + 1 // 30 built-in + 1 custom
+
+	// Home screen shows exact dynamic count (not stale 29)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 44})
+	home := m.View()
+	if !strings.Contains(home, "(31 commands)") {
+		t.Fatalf("expected dynamic slash command count (31 commands) on home screen; got:\n%s", home)
+	}
+
+	// Tall terminal shows every single slash command at once
+	m.input.SetValue("/")
+	m.syncAutocomplete()
+	if len(m.acItems) != wantTotal {
+		t.Fatalf("expected %d slash commands, got %d", wantTotal, len(m.acItems))
+	}
+	tallView := m.View()
+	if !strings.Contains(tallView, "Slash Commands (31)") || !strings.Contains(tallView, "1/31") {
+		t.Fatalf("expected all 31 commands header & counter on tall screen; got:\n%s", tallView)
+	}
+	for _, cmd := range []string{"/new", "/compact", "/undo", "/redo", "/pair", "/reload", "/clear", "/help", "/exit", "/deploy"} {
+		if !strings.Contains(tallView, cmd) {
+			t.Fatalf("expected %s visible in tall slash menu", cmd)
+		}
+	}
+	// Sidebar remains intact when slash popup opens on wide terminal
+	if !strings.Contains(tallView, "THEME") {
+		t.Fatalf("expected sidebar to stay visible when slash popup opens on wide terminal")
+	}
+
+	// Short terminal scrolls cleanly and reaches the last command (/deploy)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	shortView := m.View()
+	if !strings.Contains(shortView, "of 31) ▼") || !strings.Contains(shortView, "1/31") {
+		t.Fatalf("expected scroll indicator 'of 31) ▼' on 80x24 screen; got:\n%s", shortView)
+	}
+	for i := 0; i < 4; i++ {
+		m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	}
+	endView := m.View()
+	if !strings.Contains(endView, "31/31") || !strings.Contains(endView, "▲") || !strings.Contains(endView, "/deploy") || !strings.Contains(endView, "/exit") {
+		t.Fatalf("expected PgDown to reach last commands (/exit, /deploy, 31/31, ▲); got:\n%s", endView)
+	}
+
+	// Typing filters and resets selection index
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	if m.acIndex != 0 {
+		t.Fatalf("expected acIndex reset to 0 after typing filter char, got %d", m.acIndex)
+	}
+
+	// Ctrl+P Command Palette also includes all 31 commands with counter
+	m.input.SetValue("")
+	m.syncAutocomplete()
+	m.openOverlay(overlayCommands)
+	palView := m.View()
+	if !strings.Contains(palView, "of 31)") || !strings.Contains(palView, "1/31") {
+		t.Fatalf("expected command palette to show all 31 commands counter; got:\n%s", palView)
+	}
+}

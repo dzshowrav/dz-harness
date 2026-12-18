@@ -329,11 +329,12 @@ func buildHelpModalBody() string {
 		"  @             Mention files, agents, or skills",
 		"  Ctrl+C        Interrupt generation / Quit",
 		"",
-		"Popular Slash Commands:",
+		"All Slash Commands (30):",
 		"  /new  /sessions  /models  /agents  /themes  /settings",
 		"  /connect  /mcps  /skills  /worktrees  /cd  /rename",
 		"  /fork  /compact  /undo  /redo  /timeline  /find",
-		"  /copy  /export  /status  /usage  /debug  /pair  /reload",
+		"  /copy  /export  /variants  /sidebar  /usage  /status",
+		"  /debug  /reload  /pair  /clear  /help  /exit",
 	}, "\n")
 }
 
