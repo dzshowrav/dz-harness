@@ -274,6 +274,52 @@ func (m *tuiModel) deleteCredentialCmd(credID string) tea.Cmd {
 	}
 }
 
+func (m *tuiModel) saveCustomProviderCmd(id, baseURL, apiKey, wire string, modelList []string) tea.Cmd {
+	return func() tea.Msg {
+		resp, err := m.opts.Endpoint.PostJSON("/api/provider/custom", map[string]any{
+			"id":      id,
+			"name":    id,
+			"baseURL": baseURL,
+			"apiKey":  apiKey,
+			"wire":    wire,
+			"models":  modelList,
+		})
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			var errObj struct {
+				Error string `json:"error"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&errObj)
+			if errObj.Error != "" {
+				return actionResultMsg{Err: errObj.Error}
+			}
+			return actionResultMsg{Err: fmt.Sprintf("Failed to save provider: HTTP %d", resp.StatusCode)}
+		}
+		msg := "Saved custom provider: " + id
+		if len(modelList) > 0 {
+			msg = fmt.Sprintf("Connected %s (%s/%s)", id, id, modelList[0])
+		}
+		return actionResultMsg{Toast: msg, Reload: true}
+	}
+}
+
+func (m *tuiModel) deleteCustomProviderCmd(id string) tea.Cmd {
+	return func() tea.Msg {
+		resp, err := m.opts.Endpoint.Do(http.MethodDelete, "/api/provider/custom/"+url.PathEscape(id), nil, nil)
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return actionResultMsg{Err: fmt.Sprintf("Failed to remove provider: HTTP %d", resp.StatusCode)}
+		}
+		return actionResultMsg{Toast: "Removed custom provider: " + id, Reload: true}
+	}
+}
+
 func (m *tuiModel) runShellCmd(cmdLine string) tea.Cmd {
 	dir := m.dir
 	return func() tea.Msg {

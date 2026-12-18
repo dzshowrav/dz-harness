@@ -112,6 +112,9 @@ func ResolveEndpoint(providerID string, cfg map[string]any) (baseURL, apiKey, wi
 
 	if cfgProviders, ok := cfg["provider"].(map[string]any); ok {
 		if pMap, ok := cfgProviders[providerID].(map[string]any); ok {
+			if w, ok := pMap["wire"].(string); ok && w != "" {
+				wire = strings.ToLower(w)
+			}
 			if opts, ok := pMap["options"].(map[string]any); ok {
 				if u, ok := opts["baseURL"].(string); ok && u != "" {
 					baseURL = u
@@ -119,13 +122,55 @@ func ResolveEndpoint(providerID string, cfg map[string]any) (baseURL, apiKey, wi
 				if k, ok := opts["apiKey"].(string); ok && k != "" {
 					apiKey = k
 				}
+				if w, ok := opts["wire"].(string); ok && w != "" {
+					wire = strings.ToLower(w)
+				}
 			}
 			if u, ok := pMap["api"].(string); ok && u != "" {
 				baseURL = u
 			}
 		}
 	}
-	return strings.TrimRight(baseURL, "/"), apiKey, wire
+	baseURL = strings.TrimRight(baseURL, "/")
+	if providerID == "ollama" && baseURL != "" && !strings.HasSuffix(baseURL, "/v1") {
+		baseURL += "/v1"
+	}
+	return baseURL, apiKey, wire
+}
+
+func formatProviderError(label string, status int, raw []byte) error {
+	trimmed := strings.TrimSpace(string(raw))
+	var env struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &env) == nil {
+		errType := env.Error.Type
+		errMsg := env.Error.Message
+		if errMsg == "" {
+			errMsg = env.Message
+		}
+		if errType == "FreeUsageLimitError" || (status == http.StatusTooManyRequests && strings.Contains(strings.ToLower(errMsg), "free usage limit")) {
+			return fmt.Errorf("Free usage limit reached on this gateway (HTTP %d). Run /connect to add a free-tier API key (OpenRouter, Google Gemini, Groq), local Ollama, or a custom provider.", status)
+		}
+		if errMsg != "" {
+			if errType != "" {
+				return fmt.Errorf("%s HTTP %d (%s): %s", label, status, errType, errMsg)
+			}
+			return fmt.Errorf("%s HTTP %d: %s", label, status, errMsg)
+		}
+	}
+	// Handle flat {"error": "string"} shape.
+	var flat struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(raw, &flat) == nil && flat.Error != "" {
+		return fmt.Errorf("%s HTTP %d: %s", label, status, flat.Error)
+	}
+	return fmt.Errorf("%s HTTP %d: %s", label, status, trimmed)
 }
 
 // Complete sends a chat completion request and streams or parses the response.
@@ -220,7 +265,7 @@ func (c *Client) completeOpenAI(
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return CompletionResult{}, fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return CompletionResult{}, formatProviderError("provider", resp.StatusCode, errBody)
 	}
 
 	var res CompletionResult
@@ -399,7 +444,7 @@ func (c *Client) completeAnthropic(
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return CompletionResult{}, fmt.Errorf("anthropic HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return CompletionResult{}, formatProviderError("anthropic", resp.StatusCode, errBody)
 	}
 
 	var parsed struct {
@@ -498,7 +543,7 @@ func (c *Client) completeGemini(
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return CompletionResult{}, fmt.Errorf("gemini HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return CompletionResult{}, formatProviderError("gemini", resp.StatusCode, errBody)
 	}
 
 	var parsed struct {

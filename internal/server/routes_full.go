@@ -80,11 +80,52 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, p)
 	})
 
+	// Custom providers (OpenAI-compatible / Anthropic / Gemini / Ollama)
+	mux.HandleFunc("/api/provider/custom", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		switch r.Method {
+		case http.MethodGet:
+			cfg := config.MergedConfig(s.Opts.Global, dir)
+			writeJSON(w, http.StatusOK, config.ListCustomProviders(cfg))
+		case http.MethodPost, http.MethodPut:
+			var spec config.CustomProviderSpec
+			if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			saved, err := config.SaveCustomProvider(s.Opts.Global, spec)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/provider/custom/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/provider/custom/")
+		if r.Method == http.MethodDelete {
+			removed, err := config.DeleteCustomProvider(s.Opts.Global, id)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if !removed {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Custom provider not found"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+			return
+		}
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+	})
+
 	// Provider by ID
 	mux.HandleFunc("/api/provider/", func(w http.ResponseWriter, r *http.Request) {
 		pid := strings.TrimPrefix(r.URL.Path, "/api/provider/")
 		dir := requestDirectory(r)
-		cfg := config.MergedConfig(s.Opts.Global, dir)
+		cfg := s.configWithCredentials(dir)
 		var provModels []models.ModelInfo
 		for _, m := range models.ActiveModels(cfg) {
 			if m.ProviderID == pid {

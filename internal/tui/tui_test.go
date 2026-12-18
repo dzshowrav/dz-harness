@@ -157,6 +157,38 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 	if m.connectInteg != "anthropic" || !m.connectPromptKey || !strings.Contains(m.View(), "API Key: anthropic") {
 		t.Fatalf("expected API key prompt for anthropic; state=%q prompt=%v", m.connectInteg, m.connectPromptKey)
 	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Test + Add custom provider 4-step wizard & Ollama listing in /connect
+	m.handleSlashCommand("/connect", &cmds)
+	cv := m.View()
+	if !strings.Contains(cv, "+ Add custom provider") || !strings.Contains(cv, "Ollama (Local)") {
+		t.Fatalf("expected custom provider action & Ollama in /connect; got:\n%s", cv)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter}) // select + Add custom provider
+	if m.customStep != 1 || !strings.Contains(m.View(), "Custom Provider (1/4)") {
+		t.Fatalf("expected wizard step 1; step=%d", m.customStep)
+	}
+	m.filterInput.SetValue("lmstudio")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.customStep != 2 || m.customID != "lmstudio" {
+		t.Fatalf("expected wizard step 2 for lmstudio; step=%d id=%q", m.customStep, m.customID)
+	}
+	m.filterInput.SetValue("http://127.0.0.1:1234/v1")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.customStep != 3 || m.customBaseURL != "http://127.0.0.1:1234/v1" {
+		t.Fatalf("expected wizard step 3; step=%d url=%q", m.customStep, m.customBaseURL)
+	}
+	m.filterInput.SetValue("") // skip optional key
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.customStep != 4 {
+		t.Fatalf("expected wizard step 4; step=%d", m.customStep)
+	}
+	m.filterInput.SetValue("llama3.2,qwen2.5-coder")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.customStep != 0 || m.modelRef != "lmstudio/llama3.2" {
+		t.Fatalf("expected wizard finish and model switch to lmstudio/llama3.2; step=%d model=%q", m.customStep, m.modelRef)
+	}
 }
 
 func TestSlashCommandMenuShowsAllCommands(t *testing.T) {

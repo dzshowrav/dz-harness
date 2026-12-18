@@ -158,4 +158,33 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"providerID":"anthropic"`) {
 		t.Fatalf("expected anthropic models active after connect/key; got: %s", string(raw))
 	}
+
+	// 5. Custom provider CRUD + model activation + /api/integration listing + Ollama presence
+	resp, raw = doReq(http.MethodPost, "/api/provider/custom", map[string]any{
+		"id":      "my-local",
+		"name":    "My Local LLM",
+		"baseURL": "http://127.0.0.1:8080/v1",
+		"apiKey":  "local-key",
+		"wire":    "openai",
+		"models":  []string{"qwen2.5-coder", "llama3.2"},
+	})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"hasKey":true`) || strings.Contains(string(raw), "local-key") {
+		t.Fatalf("custom provider create failed or leaked key: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/provider/custom", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "my-local") {
+		t.Fatalf("custom provider list failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/integration", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "my-local") || !strings.Contains(string(raw), "ollama") {
+		t.Fatalf("/api/integration missing custom provider or ollama: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/model?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"providerID":"my-local"`) || !strings.Contains(string(raw), `"id":"qwen2.5-coder"`) {
+		t.Fatalf("expected custom provider model active in /api/model; got: %s", string(raw))
+	}
+	resp, _ = doReq(http.MethodDelete, "/api/provider/custom/my-local", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("custom provider delete failed: %d", resp.StatusCode)
+	}
 }

@@ -139,6 +139,11 @@ type tuiModel struct {
 	infoModal        infoDialogState
 	connectInteg     string
 	connectPromptKey bool
+	customStep       int // 0=off, 1=id, 2=baseURL, 3=apiKey, 4=models
+	customID         string
+	customBaseURL    string
+	customAPIKey     string
+	customWire       string
 
 	acMode  acMode
 	acItems []acItem
@@ -1059,7 +1064,7 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 	case "mcps":
 		*cmds = append(*cmds, m.loadExtrasCmd())
 		m.openOverlay(overlayMCPs)
-	case "connect", "login", "auth":
+	case "connect", "login", "auth", "provider":
 		*cmds = append(*cmds, m.loadExtrasCmd())
 		m.openOverlay(overlayConnect)
 	case "skills":
@@ -1180,11 +1185,29 @@ func (m *tuiModel) openOverlay(mode overlayMode) {
 	m.filterInput.SetValue("")
 	m.filterInput.EchoMode = textinput.EchoNormal
 	m.filterInput.Prompt = "> "
-	if mode == overlayConnect && m.connectPromptKey && m.connectInteg != "" {
+	switch {
+	case mode == overlayConnect && m.customStep == 1:
+		m.filterInput.Prompt = "ID> "
+		m.filterInput.Placeholder = "e.g. ollama, lmstudio, my-api"
+	case mode == overlayConnect && m.customStep == 2:
+		m.filterInput.Prompt = "URL> "
+		m.filterInput.Placeholder = "e.g. http://127.0.0.1:11434/v1"
+		if m.customBaseURL != "" {
+			m.filterInput.SetValue(m.customBaseURL)
+			m.filterInput.CursorEnd()
+		}
+	case mode == overlayConnect && m.customStep == 3:
+		m.filterInput.EchoMode = textinput.EchoPassword
+		m.filterInput.Prompt = "Key> "
+		m.filterInput.Placeholder = "API key (optional for local, Enter to skip)"
+	case mode == overlayConnect && m.customStep == 4:
+		m.filterInput.Prompt = "Models> "
+		m.filterInput.Placeholder = "Comma-separated (e.g. llama3.2,qwen2.5-coder)"
+	case mode == overlayConnect && m.connectPromptKey && m.connectInteg != "":
 		m.filterInput.EchoMode = textinput.EchoPassword
 		m.filterInput.Prompt = "Key> "
 		m.filterInput.Placeholder = "Paste API key for " + m.connectInteg + " and press Enter..."
-	} else {
+	default:
 		m.filterInput.Placeholder = "Type to filter..."
 	}
 	m.filterInput.Focus()
@@ -1300,7 +1323,19 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			}
 		}
 	case overlayConnect:
-		if m.connectInteg != "" {
+		if m.customStep > 0 {
+			switch m.customStep {
+			case 1:
+				items = append(items, overlayItem{Label: "Next: Base URL", Hint: "a-z, 0-9, -, _", Value: "__next__"})
+			case 2:
+				items = append(items, overlayItem{Label: "Next: API Key", Hint: "http:// or https://", Value: "__next__"})
+			case 3:
+				items = append(items, overlayItem{Label: "Next: Model ID(s)", Hint: "Enter skips for local", Value: "__next__"})
+			case 4:
+				items = append(items, overlayItem{Label: "Save custom provider", Hint: "writes opencode.json", Value: "__next__"})
+			}
+			items = append(items, overlayItem{Label: "<- Cancel", Hint: "Esc", Value: "__cancel_custom__"})
+		} else if m.connectInteg != "" {
 			ig := m.findIntegration(m.connectInteg)
 			if m.connectPromptKey {
 				envHint := m.connectInteg
@@ -1310,12 +1345,21 @@ func (m *tuiModel) overlayItems() []overlayItem {
 				items = append(items, overlayItem{Label: "Submit API key and connect", Hint: envHint, Value: "__submit__"})
 				items = append(items, overlayItem{Label: "<- Back to providers", Value: "__back__"})
 			} else {
+				if m.connectInteg == "ollama" {
+					items = append(items, overlayItem{Label: "+ Configure Ollama URL & models", Hint: "127.0.0.1:11434/v1", Value: "__custom_ollama__"})
+				}
+				if ig != nil && ig.Custom {
+					items = append(items, overlayItem{Label: "✎ Edit base URL & models", Hint: ig.BaseURL, Value: "__edit_custom__"})
+				}
 				items = append(items, overlayItem{Label: "+ Add API key", Hint: "stored locally", Value: "__add__"})
 				if ig != nil {
 					for _, conn := range ig.Connections {
-						if conn.Type == "env" {
+						switch conn.Type {
+						case "env":
 							items = append(items, overlayItem{Label: "✓ Env: " + conn.Name, Hint: "active via env", Value: "__env__"})
-						} else {
+						case "config":
+							items = append(items, overlayItem{Label: "✓ Config: " + conn.Label, Hint: "custom provider", Value: "__env__"})
+						default:
 							prefix := "○ "
 							hint := "Enter to activate"
 							if conn.Active {
@@ -1330,17 +1374,25 @@ func (m *tuiModel) overlayItems() []overlayItem {
 							items = append(items, overlayItem{Label: "✕ Remove: " + lbl, Hint: "delete", Value: "del:" + conn.ID})
 						}
 					}
+					if ig.Custom {
+						items = append(items, overlayItem{Label: "✕ Delete custom provider: " + ig.ID, Hint: "remove", Value: "delprov:" + ig.ID})
+					}
 				}
 				items = append(items, overlayItem{Label: "<- Back to providers", Value: "__back__"})
 			}
 		} else {
+			if q == "" || strings.Contains("add custom provider openai local ollama endpoint", q) {
+				items = append(items, overlayItem{Label: "+ Add custom provider", Hint: "Custom/Local", Value: "__custom__"})
+			}
 			for _, ig := range m.effectiveIntegrations() {
 				lbl := ig.Name
 				if lbl == "" {
 					lbl = ig.ID
 				}
 				hint := ig.Category
-				if len(ig.Connections) > 0 {
+				if ig.Custom {
+					hint = "Custom • " + truncateStr(ig.BaseURL, 26)
+				} else if len(ig.Connections) > 0 {
 					hint = fmt.Sprintf("✓ connected (%d)", len(ig.Connections))
 				} else if len(ig.Env) > 0 {
 					hint = ig.Category + " • " + ig.Env[0]
@@ -1403,6 +1455,7 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		}
 		m.connectInteg = ""
 		m.connectPromptKey = false
+		m.resetCustomWizard()
 		m.filterInput.EchoMode = textinput.EchoNormal
 		m.filterInput.Prompt = "> "
 		m.overlay = overlayNone
@@ -1425,6 +1478,72 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		}
 		return nil
 	case "enter":
+		if m.overlay == overlayConnect && m.customStep > 0 {
+			val := strings.TrimSpace(m.filterInput.Value())
+			if len(items) > 0 && m.overlayIndex < len(items) && items[m.overlayIndex].Value == "__cancel_custom__" && val == "" {
+				m.resetCustomWizard()
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			}
+			switch m.customStep {
+			case 1:
+				if val == "" {
+					*cmds = append(*cmds, m.setToast("Provider ID is required"))
+					return tea.Batch(*cmds...)
+				}
+				m.customID = strings.ToLower(val)
+				if m.customID == "ollama" && m.customBaseURL == "" {
+					m.customBaseURL = "http://127.0.0.1:11434/v1"
+				}
+				m.customStep = 2
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			case 2:
+				if !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
+					*cmds = append(*cmds, m.setToast("Base URL must start with http:// or https://"))
+					return tea.Batch(*cmds...)
+				}
+				m.customBaseURL = strings.TrimRight(val, "/")
+				if m.customWire == "" {
+					switch {
+					case strings.Contains(m.customBaseURL, "anthropic.com"):
+						m.customWire = "anthropic"
+					case strings.Contains(m.customBaseURL, "generativelanguage.googleapis.com"):
+						m.customWire = "gemini"
+					default:
+						m.customWire = "openai"
+					}
+				}
+				m.customStep = 3
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			case 3:
+				m.customAPIKey = val
+				m.customStep = 4
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			case 4:
+				var modelList []string
+				for _, part := range strings.Split(val, ",") {
+					if mid := strings.TrimSpace(part); mid != "" {
+						modelList = append(modelList, mid)
+					}
+				}
+				id, baseURL, apiKey, wire := m.customID, m.customBaseURL, m.customAPIKey, m.customWire
+				m.resetCustomWizard()
+				m.overlay = overlayNone
+				m.filterInput.EchoMode = textinput.EchoNormal
+				m.filterInput.Prompt = "> "
+				m.input.Focus()
+				if len(modelList) > 0 {
+					m.modelRef = id + "/" + modelList[0]
+					m.saveCLISetting("model", m.modelRef)
+					*cmds = append(*cmds, m.switchModelCmd(m.modelRef))
+				}
+				*cmds = append(*cmds, m.saveCustomProviderCmd(id, baseURL, apiKey, wire, modelList))
+				return tea.Batch(*cmds...)
+			}
+		}
 		if m.overlay == overlayConnect && m.connectPromptKey && m.connectInteg != "" {
 			key := strings.TrimSpace(m.filterInput.Value())
 			if len(items) > 0 && m.overlayIndex < len(items) && items[m.overlayIndex].Value == "__back__" && key == "" {
@@ -1494,8 +1613,24 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			}
 		case overlayConnect:
 			if m.connectInteg == "" {
+				if sel.Value == "__custom__" {
+					m.resetCustomWizard()
+					m.customStep = 1
+					m.openOverlay(overlayConnect)
+					return textinput.Blink
+				}
 				m.connectInteg = sel.Value
 				ig := m.findIntegration(sel.Value)
+				if sel.Value == "ollama" && (ig == nil || len(ig.Connections) == 0) {
+					m.connectInteg = ""
+					m.resetCustomWizard()
+					m.customID = "ollama"
+					m.customBaseURL = "http://127.0.0.1:11434/v1"
+					m.customWire = "openai"
+					m.customStep = 2
+					m.openOverlay(overlayConnect)
+					return textinput.Blink
+				}
 				m.connectPromptKey = ig == nil || len(ig.Connections) == 0
 				m.openOverlay(overlayConnect)
 				return textinput.Blink
@@ -1506,13 +1641,39 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.connectPromptKey = false
 				m.openOverlay(overlayConnect)
 				return textinput.Blink
+			case sel.Value == "__custom_ollama__":
+				m.connectInteg = ""
+				m.resetCustomWizard()
+				m.customID = "ollama"
+				m.customBaseURL = "http://127.0.0.1:11434/v1"
+				m.customWire = "openai"
+				m.customStep = 2
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
+			case sel.Value == "__edit_custom__":
+				ig := m.findIntegration(m.connectInteg)
+				m.resetCustomWizard()
+				if ig != nil {
+					m.customID = ig.ID
+					m.customBaseURL = ig.BaseURL
+				} else {
+					m.customID = m.connectInteg
+				}
+				m.connectInteg = ""
+				m.customStep = 2
+				m.openOverlay(overlayConnect)
+				return textinput.Blink
 			case sel.Value == "__add__":
 				m.connectPromptKey = true
 				m.openOverlay(overlayConnect)
 				return textinput.Blink
 			case sel.Value == "__env__":
 				m.connectInteg = ""
-				*cmds = append(*cmds, m.setToast("Connected via environment variable"))
+				*cmds = append(*cmds, m.setToast("Connected via config or environment"))
+			case strings.HasPrefix(sel.Value, "delprov:"):
+				pid := strings.TrimPrefix(sel.Value, "delprov:")
+				m.connectInteg = ""
+				*cmds = append(*cmds, m.deleteCustomProviderCmd(pid))
 			case strings.HasPrefix(sel.Value, "act:"):
 				m.connectInteg = ""
 				*cmds = append(*cmds, m.activateCredentialCmd(strings.TrimPrefix(sel.Value, "act:")))
@@ -1878,8 +2039,19 @@ func (m *tuiModel) renderOverlay() string {
 		title = "MCP Servers"
 	case overlayConnect:
 		title = "Connect Integration"
-		if m.connectInteg != "" {
+		switch {
+		case m.customStep == 1:
+			title = "Custom Provider (1/4): Provider ID"
+		case m.customStep == 2:
+			title = "Custom Provider (2/4): Base URL (" + m.customID + ")"
+		case m.customStep == 3:
+			title = "Custom Provider (3/4): API Key (" + m.customID + ")"
+		case m.customStep == 4:
+			title = "Custom Provider (4/4): Model IDs (" + m.customID + ")"
+		case m.connectInteg != "" && m.connectPromptKey:
 			title = "API Key: " + m.connectInteg
+		case m.connectInteg != "":
+			title = "Provider: " + m.connectInteg
 		}
 	case overlaySkills:
 		title = "Skills"
@@ -1912,12 +2084,19 @@ func (m *tuiModel) renderOverlay() string {
 		hintTxt := it.Hint
 		hintAvail := 0
 		if hintTxt != "" && rowTextW >= 32 {
+			maxHint := maxInt(10, rowTextW*45/100)
+			if lipgloss.Width(hintTxt) > maxHint {
+				hintTxt = truncateStr(hintTxt, maxHint)
+			}
 			hintAvail = lipgloss.Width(hintTxt) + 2
 		} else {
 			hintTxt = ""
 		}
-		lbl := truncateStr(it.Label, maxInt(8, rowTextW-hintAvail))
+		lbl := truncateStr(it.Label, maxInt(10, rowTextW-hintAvail))
 		gap := rowTextW - lipgloss.Width(lbl) - lipgloss.Width(hintTxt)
+		if gap < 1 && hintTxt != "" {
+			gap = 1
+		}
 		if gap < 0 {
 			gap = 0
 		}
@@ -1975,6 +2154,14 @@ func (m *tuiModel) renderOverlay() string {
 		Padding(1, 2).
 		Width(modalW).
 		Render(inner)
+}
+
+func (m *tuiModel) resetCustomWizard() {
+	m.customStep = 0
+	m.customID = ""
+	m.customBaseURL = ""
+	m.customAPIKey = ""
+	m.customWire = ""
 }
 
 func (m *tuiModel) applyTheme(name string) {

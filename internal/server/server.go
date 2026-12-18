@@ -427,8 +427,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			Name        string      `json:"name"`
 			Category    string      `json:"category,omitempty"`
 			Env         []string    `json:"env,omitempty"`
+			BaseURL     string      `json:"baseURL,omitempty"`
+			Custom      bool        `json:"custom,omitempty"`
 			Connections []connEntry `json:"connections"`
 		}
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
 		creds, _ := s.Opts.Store.ListCredentials()
 		byInteg := map[string][]connEntry{}
 		for _, c := range creds {
@@ -440,7 +444,34 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			})
 		}
 		out := []integEntry{}
+		seen := map[string]int{}
+		for _, cp := range config.ListCustomProviders(cfg) {
+			conns := append([]connEntry{}, byInteg[cp.ID]...)
+			if cp.BaseURL != "" {
+				lbl := cp.BaseURL
+				if cp.HasKey {
+					lbl += " (key set)"
+				}
+				conns = append(conns, connEntry{Type: "config", Name: cp.BaseURL, Label: lbl, Active: true})
+			}
+			entry := integEntry{
+				ID:          cp.ID,
+				Name:        cp.Name,
+				Category:    "Custom",
+				BaseURL:     cp.BaseURL,
+				Custom:      true,
+				Connections: conns,
+			}
+			seen[cp.ID] = len(out)
+			out = append(out, entry)
+		}
 		for _, ki := range models.AllIntegrations() {
+			if idx, exists := seen[ki.ID]; exists {
+				if len(out[idx].Env) == 0 {
+					out[idx].Env = ki.EnvVars
+				}
+				continue
+			}
 			conns := append([]connEntry{}, byInteg[ki.ID]...)
 			for _, envName := range ki.EnvVars {
 				if os.Getenv(envName) != "" {

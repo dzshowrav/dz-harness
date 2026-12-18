@@ -66,6 +66,8 @@ type integrationEntry struct {
 	Name        string            `json:"name"`
 	Category    string            `json:"category,omitempty"`
 	Env         []string          `json:"env,omitempty"`
+	BaseURL     string            `json:"baseURL,omitempty"`
+	Custom      bool              `json:"custom,omitempty"`
 	Connections []integrationConn `json:"connections,omitempty"`
 }
 
@@ -85,7 +87,7 @@ var builtinSlashCommands = []slashCmd{
 	{Name: "agents", Title: "Switch agent", Description: "Select active agent (build/plan/explore)", Category: "Agent", Keybind: "Tab"},
 	{Name: "themes", Aliases: []string{"theme"}, Title: "Switch theme", Description: "Preview and switch among 34 UI themes", Category: "System", Keybind: "Ctrl+T"},
 	{Name: "settings", Title: "Open settings", Description: "Configure appearance, session & behavior", Category: "System"},
-	{Name: "connect", Aliases: []string{"login", "auth"}, Title: "Connect integration", Description: "Add API key or connect a provider", Category: "Integration"},
+	{Name: "connect", Aliases: []string{"login", "auth", "provider"}, Title: "Connect integration", Description: "Add API key, Ollama, or custom provider", Category: "Integration"},
 	{Name: "mcps", Title: "MCP servers", Description: "Inspect Model Context Protocol servers", Category: "Agent"},
 	{Name: "skills", Title: "Skills", Description: "Browse and run SKILL.md instructions", Category: "Prompt"},
 	{Name: "worktrees", Title: "Manage workspaces", Description: "Create and list git worktrees", Category: "Session"},

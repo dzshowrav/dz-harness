@@ -149,11 +149,132 @@ func ActiveModels(cfg map[string]any) []ModelInfo {
 			})
 		}
 	}
+
+	// Include models declared inside custom / overridden providers in config.
+	seenModel := make(map[string]bool, len(out))
+	for _, m := range out {
+		seenModel[m.ProviderID+"/"+m.ID] = true
+	}
+	if cfgProviders, ok := cfg["provider"].(map[string]any); ok {
+		for pid, raw := range cfgProviders {
+			pm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			apiURL, _ := pm["api"].(string)
+			if opts, ok := pm["options"].(map[string]any); ok && apiURL == "" {
+				apiURL, _ = opts["baseURL"].(string)
+			}
+			isLocal := pid == "ollama" || strings.Contains(apiURL, "127.0.0.1") || strings.Contains(apiURL, "localhost")
+			if modelsMap, ok := pm["models"].(map[string]any); ok {
+				for mid, mraw := range modelsMap {
+					key := pid + "/" + mid
+					if seenModel[key] {
+						continue
+					}
+					seenModel[key] = true
+					info := ModelInfo{
+						ID:         mid,
+						ProviderID: pid,
+						Name:       mid,
+						Free:       isLocal,
+						APIURL:     apiURL,
+					}
+					if mm, ok := mraw.(map[string]any); ok {
+						if nm, ok := mm["name"].(string); ok && nm != "" {
+							info.Name = nm
+						}
+						if fr, ok := mm["free"].(bool); ok {
+							info.Free = fr
+						}
+						if lim, ok := mm["limit"].(map[string]any); ok {
+							if c, ok := lim["context"].(float64); ok {
+								info.Context = int(c)
+							}
+							if o, ok := lim["output"].(float64); ok {
+								info.Output = int(o)
+							}
+						}
+					} else if nm, ok := mraw.(string); ok && nm != "" {
+						info.Name = nm
+					}
+					out = append(out, info)
+				}
+			}
+		}
+	}
+
+	// Discover local Ollama models only when explicitly configured via OLLAMA_HOST or config.provider.ollama.
+	ollamaURL := os.Getenv("OLLAMA_HOST")
+	if cfgProviders, ok := cfg["provider"].(map[string]any); ok {
+		if pm, ok := cfgProviders["ollama"].(map[string]any); ok {
+			if u, ok := pm["api"].(string); ok && u != "" {
+				ollamaURL = u
+			} else if opts, ok := pm["options"].(map[string]any); ok {
+				if u, ok := opts["baseURL"].(string); ok && u != "" {
+					ollamaURL = u
+				}
+			}
+			if ollamaURL == "" {
+				ollamaURL = "http://127.0.0.1:11434"
+			}
+		}
+	}
+	if ollamaURL != "" {
+		for _, m := range DiscoverOllamaModels(ollamaURL) {
+			key := m.ProviderID + "/" + m.ID
+			if !seenModel[key] {
+				seenModel[key] = true
+				out = append(out, m)
+			}
+		}
+	}
+
 	sort.Slice(out, func(i, j int) bool {
 		ki := out[i].ProviderID + "/" + out[i].ID
 		kj := out[j].ProviderID + "/" + out[j].ID
 		return ki < kj
 	})
+	return out
+}
+
+// DiscoverOllamaModels queries an Ollama server's /api/tags endpoint with a short timeout.
+func DiscoverOllamaModels(baseURL string) []ModelInfo {
+	host := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	host = strings.TrimSuffix(host, "/v1")
+	if host == "" {
+		return nil
+	}
+	client := &http.Client{Timeout: 350 * time.Millisecond}
+	resp, err := client.Get(host + "/api/tags")
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil
+	}
+	var parsed struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return nil
+	}
+	out := make([]ModelInfo, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if m.Name == "" {
+			continue
+		}
+		out = append(out, ModelInfo{
+			ID:         m.Name,
+			ProviderID: "ollama",
+			Name:       m.Name,
+			Free:       true,
+			APIURL:     host + "/v1",
+		})
+	}
 	return out
 }
 
@@ -174,6 +295,7 @@ func KnownEnvIntegrations() []struct {
 		{ID: "opencode", Name: "OpenCode", EnvVars: []string{"OPENCODE_API_KEY"}},
 		{ID: "openrouter", Name: "OpenRouter", EnvVars: []string{"OPENROUTER_API_KEY"}},
 		{ID: "xai", Name: "xAI", EnvVars: []string{"XAI_API_KEY"}},
+		{ID: "ollama", Name: "Ollama (Local)", EnvVars: []string{"OLLAMA_HOST"}},
 		{ID: "exa", Name: "Exa", EnvVars: []string{"EXA_API_KEY"}},
 		{ID: "firecrawl", Name: "Firecrawl", EnvVars: []string{"FIRECRAWL_API_KEY"}},
 	}
