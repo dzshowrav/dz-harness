@@ -51,6 +51,14 @@ const (
 	overlayAgents
 	overlaySessions
 	overlayThemes
+	overlaySettings
+	overlayMCPs
+	overlayConnect
+	overlaySkills
+	overlayWorktrees
+	overlayTimeline
+	overlayFind
+	overlayInfo
 )
 
 type chatTool struct {
@@ -127,6 +135,27 @@ type tuiModel struct {
 	overlay      overlayMode
 	filterInput  textinput.Model
 	overlayIndex int
+	prevTheme    string
+	infoModal    infoDialogState
+	connectInteg string
+
+	acMode  acMode
+	acItems []acItem
+	acIndex int
+	acStart int
+
+	shellMode bool
+	toastText string
+	toastSeq  int
+
+	mcps         []mcpStatusEntry
+	skills       []skillItem
+	commands     []commandItem
+	worktrees    []worktreeEntry
+	integrations []integrationEntry
+	files        []string
+
+	reverted []chatEntry
 
 	eventCh chan tea.Msg
 }
@@ -243,6 +272,7 @@ func (m *tuiModel) Init() tea.Cmd {
 		m.spin.Tick,
 		textinput.Blink,
 		m.bootstrapCmd(),
+		m.loadExtrasCmd(),
 		m.listenSSECmd(),
 	)
 }
@@ -538,10 +568,54 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshViewport()
 
 	case serverStreamClosedMsg:
-		if m.ctx.Err() == nil {
-			cmds = append(cmds, tea.Tick(2*time.Second, func(time.Time) tea.Msg {
-				return nil
-			}))
+		cmds = append(cmds, m.setToast("Disconnected from server stream"))
+
+	case toastClearMsg:
+		if msg.ID == m.toastSeq {
+			m.toastText = ""
+		}
+
+	case extraLoadedMsg:
+		m.mcps = msg.MCPs
+		m.skills = msg.Skills
+		m.commands = msg.Commands
+		m.worktrees = msg.Worktrees
+		m.integrations = msg.Integrations
+		m.files = msg.Files
+
+	case shellOutputMsg:
+		label := "$ " + msg.Cmd
+		if msg.Output != "" {
+			label += "\n" + msg.Output
+		}
+		role := "system"
+		if msg.Err {
+			role = "error"
+		}
+		m.entries = append(m.entries, chatEntry{Role: role, Text: label, Timestamp: time.Now()})
+		m.refreshViewport()
+
+	case actionResultMsg:
+		if msg.Err != "" {
+			cmds = append(cmds, m.setToast("Error: "+msg.Err))
+		} else if msg.Toast != "" {
+			cmds = append(cmds, m.setToast(msg.Toast))
+		}
+		if msg.Title != "" {
+			m.sesTitle = msg.Title
+		}
+		if msg.Session != nil && msg.Session.ID != "" {
+			m.sessionID = msg.Session.ID
+			m.sesTitle = msg.Session.Title
+			m.entries = nil
+			m.refreshViewport()
+		}
+		if msg.InfoDlg != nil {
+			m.infoModal = *msg.InfoDlg
+			m.overlay = overlayInfo
+		}
+		if msg.Reload {
+			cmds = append(cmds, m.bootstrapCmd(), m.loadExtrasCmd())
 		}
 
 	case promptSubmittedMsg:
@@ -558,6 +632,58 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.overlay != overlayNone {
 			return m, m.handleOverlayKey(msg, &cmds)
+		}
+		if m.acMode != acNone {
+			switch msg.String() {
+			case "up", "ctrl+k":
+				if len(m.acItems) > 0 {
+					m.acIndex = (m.acIndex - 1 + len(m.acItems)) % len(m.acItems)
+				}
+				return m, nil
+			case "down", "ctrl+j":
+				if len(m.acItems) > 0 {
+					m.acIndex = (m.acIndex + 1) % len(m.acItems)
+				}
+				return m, nil
+			case "esc":
+				m.acMode = acNone
+				return m, nil
+			case "tab":
+				if len(m.acItems) > 0 && m.acIndex < len(m.acItems) {
+					m.applyAutocomplete(m.acItems[m.acIndex], false)
+				}
+				return m, nil
+			case "enter":
+				if len(m.acItems) > 0 && m.acIndex < len(m.acItems) {
+					sel := m.acItems[m.acIndex]
+					if m.acMode == acSlash {
+						val := strings.TrimSpace(m.input.Value())
+						// If args already typed after space, execute as typed; else run selected command.
+						if strings.Contains(val, " ") {
+							m.acMode = acNone
+							m.input.SetValue("")
+							if quit := m.handleSlashCommand(val, &cmds); quit {
+								return m, tea.Quit
+							}
+							m.refreshViewport()
+							return m, tea.Batch(cmds...)
+						}
+						if sel.HasArgs {
+							m.applyAutocomplete(sel, true)
+							return m, nil
+						}
+						m.acMode = acNone
+						m.input.SetValue("")
+						if quit := m.handleSlashCommand("/"+sel.Value, &cmds); quit {
+							return m, tea.Quit
+						}
+						m.refreshViewport()
+						return m, tea.Batch(cmds...)
+					}
+					m.applyAutocomplete(sel, true)
+					return m, nil
+				}
+			}
 		}
 		switch msg.String() {
 		case "ctrl+c":
@@ -576,8 +702,30 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "ctrl+d":
 			return m, tea.Quit
+		case "esc":
+			if m.shellMode {
+				m.shellMode = false
+				m.input.Placeholder = "Ask anything... (/ for commands, @ files, ! shell)"
+				return m, nil
+			}
+		case "?":
+			if strings.TrimSpace(m.input.Value()) == "" {
+				m.infoModal = infoDialogState{Title: "Help", Body: buildHelpModalBody(), Footer: "Esc / Enter close"}
+				m.overlay = overlayInfo
+				return m, nil
+			}
+		case "!":
+			if !m.shellMode && strings.TrimSpace(m.input.Value()) == "" {
+				m.shellMode = true
+				m.input.SetValue("")
+				m.input.Placeholder = "Run a command... (Esc to return to prompt)"
+				return m, nil
+			}
 		case "tab":
 			m.cycleAgent(&cmds)
+			return m, tea.Batch(cmds...)
+		case "ctrl+n":
+			cmds = append(cmds, m.newSessionCmd())
 			return m, tea.Batch(cmds...)
 		case "ctrl+p":
 			m.openOverlay(overlayCommands)
@@ -609,6 +757,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.input.SetValue("")
+			m.acMode = acNone
+			if m.shellMode {
+				cmds = append(cmds, m.runShellCmd(val))
+				return m, tea.Batch(cmds...)
+			}
 			if strings.HasPrefix(val, "/") {
 				if quit := m.handleSlashCommand(val, &cmds); quit {
 					return m, tea.Quit
@@ -622,6 +775,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		cmds = append(cmds, cmd)
+		m.syncAutocomplete()
 
 	case tea.MouseMsg:
 		var cmd tea.Cmd
@@ -758,51 +912,229 @@ func (m *tuiModel) cycleAgent(cmds *[]tea.Cmd) {
 	*cmds = append(*cmds, m.switchAgentCmd(m.agentName))
 }
 
+func (m *tuiModel) syncAutocomplete() {
+	val := m.input.Value()
+	if m.shellMode || val == "" {
+		m.acMode = acNone
+		m.acItems = nil
+		return
+	}
+	if strings.HasPrefix(val, "/") && !strings.Contains(val, " ") {
+		m.acMode = acSlash
+		m.acStart = 0
+		m.acItems = filterSlashCommands(val, m.commands)
+		if m.acIndex >= len(m.acItems) {
+			m.acIndex = 0
+		}
+		return
+	}
+	// Trigger @ mention on trailing token starting with '@'
+	pos := m.input.Position()
+	if pos > len(val) {
+		pos = len(val)
+	}
+	before := val[:pos]
+	atIdx := strings.LastIndex(before, "@")
+	if atIdx >= 0 && (atIdx == 0 || before[atIdx-1] == ' ' || before[atIdx-1] == '\n') {
+		frag := before[atIdx:]
+		if !strings.ContainsAny(frag, " \t\n") {
+			m.acMode = acMention
+			m.acStart = atIdx
+			m.acItems = filterMentionItems(frag, m.files, m.agents, m.skills)
+			if m.acIndex >= len(m.acItems) {
+				m.acIndex = 0
+			}
+			return
+		}
+	}
+	m.acMode = acNone
+	m.acItems = nil
+}
+
+func (m *tuiModel) applyAutocomplete(it acItem, addSpace bool) {
+	if m.acMode == acSlash {
+		txt := "/" + it.Value
+		if addSpace || it.HasArgs {
+			txt += " "
+		}
+		m.input.SetValue(txt)
+		m.input.CursorEnd()
+		m.acMode = acNone
+		return
+	}
+	if m.acMode == acMention {
+		val := m.input.Value()
+		pos := m.input.Position()
+		if pos > len(val) {
+			pos = len(val)
+		}
+		before := val[:m.acStart]
+		after := val[pos:]
+		rep := "@" + it.Value
+		if addSpace {
+			rep += " "
+		}
+		m.input.SetValue(before + rep + after)
+		m.input.SetCursor(len(before) + len(rep))
+		m.acMode = acNone
+	}
+}
+
 func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
-	parts := strings.Fields(raw)
-	switch parts[0] {
-	case "/exit", "/quit", "/q":
+	parts := strings.Fields(strings.TrimSpace(raw))
+	if len(parts) == 0 {
+		return false
+	}
+	argStr := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), parts[0]))
+	cmd := findSlashCommand(parts[0], m.commands)
+	name := strings.TrimPrefix(strings.ToLower(parts[0]), "/")
+	if cmd != nil {
+		name = cmd.Name
+	}
+
+	switch name {
+	case "exit", "quit", "q":
 		return true
-	case "/help":
-		m.entries = append(m.entries, chatEntry{
-			Role: "system",
-			Text: "Slash commands:\n  /new        Create a new session\n  /models     Open model picker (Ctrl+M)\n  /agents     Open agent picker (Tab cycles)\n  /sessions   Open session switcher (Ctrl+S)\n  /themes     Open theme picker (Ctrl+T)\n  /thinking   Toggle thinking blocks\n  /sidebar    Toggle info sidebar (Ctrl+B)\n  /clear      Clear transcript view\n  /exit       Quit TUI",
-		})
-	case "/models":
+	case "help":
+		m.infoModal = infoDialogState{Title: "Help", Body: buildHelpModalBody(), Footer: "Esc / Enter close"}
+		m.overlay = overlayInfo
+	case "models":
 		m.openOverlay(overlayModels)
-	case "/agents":
+	case "agents":
 		m.openOverlay(overlayAgents)
-	case "/sessions":
+	case "sessions", "resume", "continue":
 		m.openOverlay(overlaySessions)
-	case "/themes", "/theme":
+	case "themes", "theme":
 		m.openOverlay(overlayThemes)
-	case "/new":
+	case "settings":
+		m.openOverlay(overlaySettings)
+	case "mcps":
+		*cmds = append(*cmds, m.loadExtrasCmd())
+		m.openOverlay(overlayMCPs)
+	case "connect", "login", "auth":
+		*cmds = append(*cmds, m.loadExtrasCmd())
+		m.openOverlay(overlayConnect)
+	case "skills":
+		*cmds = append(*cmds, m.loadExtrasCmd())
+		m.openOverlay(overlaySkills)
+	case "worktrees":
+		*cmds = append(*cmds, m.loadExtrasCmd())
+		m.openOverlay(overlayWorktrees)
+	case "timeline":
+		m.openOverlay(overlayTimeline)
+	case "find":
+		m.openOverlay(overlayFind)
+	case "status":
+		m.infoModal = m.buildStatusModal()
+		m.overlay = overlayInfo
+	case "debug":
+		m.infoModal = m.buildDebugModal()
+		m.overlay = overlayInfo
+	case "usage":
+		m.infoModal = m.buildUsageModal()
+		m.overlay = overlayInfo
+	case "pair", "web":
+		*cmds = append(*cmds, m.pairCmd())
+	case "reload":
+		*cmds = append(*cmds, m.reloadConfigCmd())
+	case "fork":
+		*cmds = append(*cmds, m.forkSessionCmd())
+	case "compact":
+		*cmds = append(*cmds, m.compactSessionCmd())
+	case "export":
+		*cmds = append(*cmds, m.exportSessionCmd())
+	case "copy":
+		for i := len(m.entries) - 1; i >= 0; i-- {
+			if m.entries[i].Role == "assistant" && strings.TrimSpace(m.entries[i].Text) != "" {
+				*cmds = append(*cmds, m.setToast(copyToClipboard(m.entries[i].Text)))
+				return false
+			}
+		}
+		*cmds = append(*cmds, m.setToast("No assistant response to copy"))
+	case "undo":
+		if len(m.entries) > 0 {
+			last := m.entries[len(m.entries)-1]
+			m.reverted = append(m.reverted, last)
+			m.entries = m.entries[:len(m.entries)-1]
+			*cmds = append(*cmds, m.setToast("Reverted last turn (/redo to restore)"))
+		}
+	case "redo":
+		if len(m.reverted) > 0 {
+			last := m.reverted[len(m.reverted)-1]
+			m.reverted = m.reverted[:len(m.reverted)-1]
+			m.entries = append(m.entries, last)
+			*cmds = append(*cmds, m.setToast("Restored reverted turn"))
+		}
+	case "rename":
+		if argStr == "" {
+			*cmds = append(*cmds, m.setToast("Usage: /rename <new title>"))
+			return false
+		}
+		*cmds = append(*cmds, m.renameSessionCmd(argStr))
+	case "cd":
+		if argStr == "" {
+			*cmds = append(*cmds, m.setToast("Usage: /cd <directory>"))
+			return false
+		}
+		target := argStr
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(m.dir, target)
+		}
+		if st, err := os.Stat(target); err != nil || !st.IsDir() {
+			*cmds = append(*cmds, m.setToast("Not a directory: "+argStr))
+			return false
+		}
+		_ = os.Chdir(target)
+		m.dir = target
+		*cmds = append(*cmds, m.setToast("Changed directory to "+filepath.Base(target)), m.bootstrapCmd(), m.loadExtrasCmd())
+	case "new":
 		*cmds = append(*cmds, m.newSessionCmd())
-	case "/thinking":
+	case "thinking", "variants", "effort":
 		m.thinking = !m.thinking
-		m.entries = append(m.entries, chatEntry{
-			Role: "system",
-			Text: fmt.Sprintf("Thinking display: %v", m.thinking),
-		})
-	case "/sidebar":
+		m.saveCLISetting("thinking", m.thinking)
+		*cmds = append(*cmds, m.setToast(fmt.Sprintf("Thinking display: %v", m.thinking)))
+	case "sidebar":
 		m.sidebar = !m.sidebar
 		m.saveCLISetting("sidebar", m.sidebar)
 		m.resizeLayout()
-	case "/clear":
+	case "clear":
 		m.entries = nil
 	default:
-		m.entries = append(m.entries, chatEntry{
-			Role: "error",
-			Text: "Unknown slash command: " + parts[0] + " (try /help)",
-		})
+		if cmd != nil && cmd.Custom {
+			for _, c := range m.commands {
+				if c.Name == name {
+					msg := strings.TrimSpace(c.Template)
+					if argStr != "" {
+						msg = strings.ReplaceAll(msg, "$ARGUMENTS", argStr)
+						if msg == c.Template {
+							msg += "\n" + argStr
+						}
+					}
+					if msg != "" {
+						m.submitText(msg, cmds)
+						return false
+					}
+				}
+			}
+		}
+		*cmds = append(*cmds, m.setToast("Unknown command: "+parts[0]+" (type /help)"))
 	}
 	return false
 }
 
 func (m *tuiModel) openOverlay(mode overlayMode) {
+	m.acMode = acNone
 	m.overlay = mode
 	m.overlayIndex = 0
+	if mode == overlayThemes {
+		m.prevTheme = m.themeName
+	}
 	m.filterInput.SetValue("")
+	if mode == overlayConnect && m.connectInteg != "" {
+		m.filterInput.Placeholder = "Enter API key for " + m.connectInteg + " and press Enter..."
+	} else {
+		m.filterInput.Placeholder = "Type to filter..."
+	}
 	m.filterInput.Focus()
 }
 
@@ -817,20 +1149,10 @@ func (m *tuiModel) overlayItems() []overlayItem {
 	var items []overlayItem
 	switch m.overlay {
 	case overlayCommands:
-		all := []overlayItem{
-			{Label: "Switch Model", Hint: "Ctrl+M", Value: "models"},
-			{Label: "Switch Agent", Hint: "Tab", Value: "agents"},
-			{Label: "Switch Session", Hint: "Ctrl+S", Value: "sessions"},
-			{Label: "Switch Theme", Hint: "Ctrl+T", Value: "themes"},
-			{Label: "New Session", Hint: "/new", Value: "new"},
-			{Label: "Toggle Sidebar", Hint: "Ctrl+B", Value: "sidebar"},
-			{Label: "Toggle Thinking", Hint: "/thinking", Value: "thinking"},
-			{Label: "Clear View", Hint: "/clear", Value: "clear"},
-			{Label: "Quit", Hint: "Ctrl+C", Value: "quit"},
-		}
-		for _, it := range all {
-			if q == "" || strings.Contains(strings.ToLower(it.Label), q) {
-				items = append(items, it)
+		for _, c := range allSlashCommands(m.commands) {
+			lbl := "/" + c.Name + "  " + c.Title
+			if q == "" || strings.Contains(strings.ToLower(lbl+" "+c.Description), q) {
+				items = append(items, overlayItem{Label: "/" + c.Name + " — " + c.Title, Hint: c.Keybind, Value: c.Name})
 			}
 		}
 	case overlayModels:
@@ -873,28 +1195,121 @@ func (m *tuiModel) overlayItems() []overlayItem {
 				items = append(items, overlayItem{Label: name, Hint: hint, Value: name})
 			}
 		}
+	case overlaySettings:
+		all := []overlayItem{
+			{Label: "Theme", Hint: m.themeName, Value: "theme"},
+			{Label: "Sidebar", Hint: fmt.Sprintf("%v", m.sidebar), Value: "sidebar"},
+			{Label: "Thinking display", Hint: fmt.Sprintf("%v", m.thinking), Value: "thinking"},
+			{Label: "Auto-approve permissions", Hint: fmt.Sprintf("%v", m.opts.Auto), Value: "auto"},
+		}
+		for _, it := range all {
+			if q == "" || strings.Contains(strings.ToLower(it.Label), q) {
+				items = append(items, it)
+			}
+		}
+	case overlayMCPs:
+		for _, mc := range m.mcps {
+			if q == "" || strings.Contains(strings.ToLower(mc.Name+" "+mc.Status.Status), q) {
+				items = append(items, overlayItem{Label: mc.Name, Hint: mc.Status.Status, Value: mc.Name})
+			}
+		}
+	case overlayConnect:
+		if m.connectInteg != "" {
+			items = append(items, overlayItem{Label: "Save API key for " + m.connectInteg, Hint: "Enter", Value: m.connectInteg})
+		} else {
+			for _, ig := range m.integrations {
+				lbl := ig.Name
+				if lbl == "" {
+					lbl = ig.ID
+				}
+				if q == "" || strings.Contains(strings.ToLower(lbl+" "+ig.ID), q) {
+					items = append(items, overlayItem{Label: lbl, Hint: ig.ID, Value: ig.ID})
+				}
+			}
+		}
+	case overlaySkills:
+		for _, sk := range m.skills {
+			if q == "" || strings.Contains(strings.ToLower(sk.Name+" "+sk.Description), q) {
+				items = append(items, overlayItem{Label: sk.Name, Hint: truncateStr(sk.Description, 24), Value: sk.Name})
+			}
+		}
+	case overlayWorktrees:
+		items = append(items, overlayItem{Label: "+ Create new git worktree", Hint: "new", Value: "__new__"})
+		for _, wt := range m.worktrees {
+			lbl := filepath.Base(wt.Directory)
+			if q == "" || strings.Contains(strings.ToLower(wt.Directory), q) {
+				items = append(items, overlayItem{Label: lbl, Hint: wt.Strategy, Value: wt.Directory})
+			}
+		}
+	case overlayTimeline:
+		for i, e := range m.entries {
+			snip := strings.ReplaceAll(strings.TrimSpace(e.Text), "\n", " ")
+			if snip == "" {
+				snip = "(" + e.Role + ")"
+			}
+			lbl := fmt.Sprintf("#%d [%s] %s", i+1, e.Role, truncateStr(snip, 38))
+			if q == "" || strings.Contains(strings.ToLower(lbl), q) {
+				items = append(items, overlayItem{Label: lbl, Hint: e.Timestamp.Format("15:04"), Value: fmt.Sprintf("%d", i)})
+			}
+		}
+	case overlayFind:
+		for i, e := range m.entries {
+			if q == "" || strings.Contains(strings.ToLower(e.Text), q) {
+				snip := strings.ReplaceAll(strings.TrimSpace(e.Text), "\n", " ")
+				items = append(items, overlayItem{Label: fmt.Sprintf("[%s] %s", e.Role, truncateStr(snip, 42)), Value: fmt.Sprintf("%d", i)})
+			}
+		}
 	}
 	return items
 }
 
 func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
+	if m.overlay == overlayInfo {
+		switch msg.String() {
+		case "esc", "enter", "q", "ctrl+c":
+			m.overlay = overlayNone
+			m.input.Focus()
+		}
+		return nil
+	}
 	items := m.overlayItems()
 	switch msg.String() {
 	case "esc", "ctrl+c":
+		if m.overlay == overlayThemes && m.prevTheme != "" {
+			m.applyTheme(m.prevTheme)
+		}
+		m.connectInteg = ""
 		m.overlay = overlayNone
 		m.input.Focus()
 		return nil
 	case "up", "ctrl+k":
 		if m.overlayIndex > 0 {
 			m.overlayIndex--
+			if m.overlay == overlayThemes && m.overlayIndex < len(items) {
+				m.applyTheme(items[m.overlayIndex].Value)
+			}
 		}
 		return nil
 	case "down", "ctrl+j":
 		if m.overlayIndex < len(items)-1 {
 			m.overlayIndex++
+			if m.overlay == overlayThemes && m.overlayIndex < len(items) {
+				m.applyTheme(items[m.overlayIndex].Value)
+			}
 		}
 		return nil
 	case "enter":
+		if m.overlay == overlayConnect && m.connectInteg != "" {
+			key := strings.TrimSpace(m.filterInput.Value())
+			integ := m.connectInteg
+			m.connectInteg = ""
+			m.overlay = overlayNone
+			m.input.Focus()
+			if key != "" {
+				*cmds = append(*cmds, m.saveCredentialCmd(integ, key))
+			}
+			return tea.Batch(*cmds...)
+		}
 		if len(items) == 0 || m.overlayIndex >= len(items) {
 			m.overlay = overlayNone
 			m.input.Focus()
@@ -906,40 +1321,57 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		m.input.Focus()
 		switch mode {
 		case overlayCommands:
-			switch sel.Value {
-			case "models":
-				m.openOverlay(overlayModels)
-			case "agents":
-				m.openOverlay(overlayAgents)
-			case "sessions":
-				m.openOverlay(overlaySessions)
-			case "themes":
-				m.openOverlay(overlayThemes)
-			case "new":
-				*cmds = append(*cmds, m.newSessionCmd())
-			case "sidebar":
-				m.sidebar = !m.sidebar
-				m.saveCLISetting("sidebar", m.sidebar)
-				m.resizeLayout()
-			case "thinking":
-				m.thinking = !m.thinking
-			case "clear":
-				m.entries = nil
-			case "quit":
+			if quit := m.handleSlashCommand("/"+sel.Value, cmds); quit {
 				return tea.Quit
 			}
 		case overlayModels:
 			m.modelRef = sel.Value
 			m.saveCLISetting("model", sel.Value)
-			*cmds = append(*cmds, m.switchModelCmd(sel.Value))
+			*cmds = append(*cmds, m.switchModelCmd(sel.Value), m.setToast("Model: "+sel.Value))
 		case overlayAgents:
 			m.agentName = sel.Value
-			*cmds = append(*cmds, m.switchAgentCmd(sel.Value))
+			*cmds = append(*cmds, m.switchAgentCmd(sel.Value), m.setToast("Agent: "+sel.Value))
 		case overlaySessions:
 			*cmds = append(*cmds, m.loadSessionCmd(sel.Value))
 		case overlayThemes:
 			m.applyTheme(sel.Value)
 			m.saveCLISetting("theme", sel.Value)
+			*cmds = append(*cmds, m.setToast("Theme: "+sel.Value))
+		case overlaySettings:
+			switch sel.Value {
+			case "theme":
+				m.openOverlay(overlayThemes)
+				return textinput.Blink
+			case "sidebar":
+				m.sidebar = !m.sidebar
+				m.saveCLISetting("sidebar", m.sidebar)
+				m.resizeLayout()
+				m.openOverlay(overlaySettings)
+			case "thinking":
+				m.thinking = !m.thinking
+				m.saveCLISetting("thinking", m.thinking)
+				m.openOverlay(overlaySettings)
+			case "auto":
+				m.opts.Auto = !m.opts.Auto
+				m.openOverlay(overlaySettings)
+			}
+		case overlayConnect:
+			m.connectInteg = sel.Value
+			m.openOverlay(overlayConnect)
+			return textinput.Blink
+		case overlaySkills:
+			m.input.SetValue("Use skill @" + sel.Value + ": ")
+			m.input.CursorEnd()
+		case overlayWorktrees:
+			if sel.Value == "__new__" {
+				*cmds = append(*cmds, m.createWorktreeCmd())
+			} else if sel.Value != "" {
+				_ = os.Chdir(sel.Value)
+				m.dir = sel.Value
+				*cmds = append(*cmds, m.setToast("Switched worktree: "+filepath.Base(sel.Value)), m.bootstrapCmd())
+			}
+		case overlayTimeline, overlayFind:
+			m.viewport.GotoTop()
 		}
 		m.refreshViewport()
 		return tea.Batch(*cmds...)
@@ -1087,19 +1519,7 @@ func (m *tuiModel) refreshViewport() {
 }
 
 func (m *tuiModel) renderHomeScreen(width int) string {
-	leftLines := logoLeft
-	rightLines := logoRight
-	if m.opts.Mini || width < 46 {
-		leftLines = miniLogoLeft
-		rightLines = miniLogoRight
-	}
-	leftStyle := lipgloss.NewStyle().Foreground(m.pal.TextMuted)
-	rightStyle := lipgloss.NewStyle().Foreground(m.pal.Text).Bold(true)
-	var logoRows []string
-	for i := range leftLines {
-		logoRows = append(logoRows, leftStyle.Render(leftLines[i])+" "+rightStyle.Render(rightLines[i]))
-	}
-	logo := strings.Join(logoRows, "\n")
+	logo := renderLogo(m.pal, m.opts.Mini || width < 46)
 
 	brandPill := lipgloss.NewStyle().
 		Bold(true).
@@ -1124,10 +1544,10 @@ func (m *tuiModel) renderHomeScreen(width int) string {
 		Width(minInt(width-4, 62)).
 		Render(
 			lipgloss.NewStyle().Foreground(m.pal.Primary).Bold(true).Render("Quick Shortcuts") + "\n" +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Tab") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("       Switch agent (Build / Plan)\n") +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+M") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Pick model ("+fmt.Sprintf("%d", len(m.models))+" available)\n") +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+S") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Switch session ("+fmt.Sprintf("%d", len(m.sessions))+" recent)\n") +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+P") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Command palette  •  /help for slash commands"),
+				lipgloss.NewStyle().Foreground(m.pal.Text).Render("/") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("         Slash command menu (29 commands)  •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("@") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" files/agents\n") +
+				lipgloss.NewStyle().Foreground(m.pal.Text).Render("!") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("         Inline shell mode                 •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Tab") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" switch agent\n") +
+				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+M") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Pick model ("+fmt.Sprintf("%d", len(m.models))+" available)   •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+T") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" 34 themes\n") +
+				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+S") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Sessions ("+fmt.Sprintf("%d", len(m.sessions))+" recent)         •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+P") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" palette / ? help"),
 		)
 
 	inner := lipgloss.JoinVertical(lipgloss.Center,
@@ -1204,16 +1624,36 @@ func (m *tuiModel) View() string {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, body, " ", sb)
 	}
 
+	pillLabel := strings.ToUpper(m.agentName)
+	pillBg := m.agentColor()
+	borderClr := m.agentColor()
+	if m.shellMode {
+		pillLabel = "SHELL"
+		pillBg = m.pal.Warning
+		borderClr = m.pal.Warning
+	}
 	agPill := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(m.pal.Bg).
-		Background(m.agentColor()).
+		Background(pillBg).
 		Padding(0, 1).
-		Render(strings.ToUpper(m.agentName))
+		Render(pillLabel)
 
 	modPill := lipgloss.NewStyle().
 		Foreground(m.pal.Secondary).
 		Render(m.modelRef)
+
+	var statusTags []string
+	if m.thinking {
+		statusTags = append(statusTags, lipgloss.NewStyle().Foreground(m.pal.Purple).Render("• thinking"))
+	}
+	if m.opts.Auto {
+		statusTags = append(statusTags, lipgloss.NewStyle().Foreground(m.pal.Warning).Render("• auto"))
+	}
+	extraTag := ""
+	if len(statusTags) > 0 {
+		extraTag = "  " + strings.Join(statusTags, " ")
+	}
 
 	promptBox := lipgloss.NewStyle().
 		BorderStyle(lipgloss.ThickBorder()).
@@ -1221,26 +1661,47 @@ func (m *tuiModel) View() string {
 		BorderTop(true).
 		BorderBottom(true).
 		BorderRight(false).
-		BorderForeground(m.agentColor()).
+		BorderForeground(borderClr).
 		Background(m.pal.BgElement).
 		Padding(0, 1).
 		Width(mainW - 2).
-		Render(m.input.View() + "\n" + agPill + " " + modPill)
+		Render(m.input.View() + "\n" + agPill + " " + modPill + extraTag)
 
-	var slashHint string
-	if strings.HasPrefix(m.input.Value(), "/") && m.overlay == overlayNone {
-		slashHint = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Padding(0, 1).Render(
-			"Commands: /help  /new  /models  /agents  /sessions  /themes  /thinking  /sidebar  /clear  /exit",
-		)
+	if m.acMode != acNone && m.overlay == overlayNone {
+		acPopup := renderAutocompletePopup(mainW, m.pal, m.acMode, m.acItems, m.acIndex)
+		acH := lipgloss.Height(acPopup)
+		bodyLines := strings.Split(body, "\n")
+		if acH < len(bodyLines) {
+			bodyLines = bodyLines[:len(bodyLines)-acH]
+			body = strings.Join(bodyLines, "\n") + "\n" + acPopup
+		} else {
+			body = acPopup
+		}
+	}
+
+	footerText := "Tab agent  ! shell  / commands  @ mention  Ctrl+M model  Ctrl+S session  Ctrl+T theme"
+	if m.toastText != "" {
+		footer := lipgloss.NewStyle().
+			Background(m.pal.Primary).
+			Foreground(m.pal.Bg).
+			Bold(true).
+			Padding(0, 1).
+			Render("✓ " + truncateStr(m.toastText, totalW-4))
+		screen := lipgloss.JoinVertical(lipgloss.Left, header, body, promptBox, footer)
+		if m.overlay != overlayNone {
+			modal := m.renderOverlay()
+			return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal,
+				lipgloss.WithWhitespaceChars(" "),
+				lipgloss.WithWhitespaceForeground(m.pal.Bg),
+			)
+		}
+		return screen
 	}
 
 	footerLeft := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
-		truncateStr("Tab agent  Ctrl+M model  Ctrl+S sessions  Ctrl+T theme  Ctrl+P palette  Ctrl+B sidebar", totalW),
+		truncateStr(footerText, totalW),
 	)
 	footer := lipgloss.NewStyle().Padding(0, 1).Render(footerLeft)
-	if slashHint != "" {
-		footer = slashHint
-	}
 
 	screen := lipgloss.JoinVertical(lipgloss.Left, header, body, promptBox, footer)
 
@@ -1268,6 +1729,8 @@ func (m *tuiModel) renderSidebar(w, h int) string {
 		"",
 		sect("THEME", truncateStr(m.themeName, w-4)),
 		"",
+		sect("MCP / SKILLS", fmt.Sprintf("%d mcp  •  %d skills", len(m.mcps), len(m.skills))),
+		"",
 		sect("TOKENS", fmt.Sprintf("in: %d\nout: %d\ncost: $%.4f", m.tokensIn, m.tokensOut, m.cost)),
 		"",
 		sect("SERVER", truncateStr(m.opts.Endpoint.URL, w-4)),
@@ -1284,6 +1747,9 @@ func (m *tuiModel) renderSidebar(w, h int) string {
 }
 
 func (m *tuiModel) renderOverlay() string {
+	if m.overlay == overlayInfo {
+		return renderInfoModal(m.infoModal.Title, m.infoModal.Body, m.infoModal.Footer, m.width, m.pal)
+	}
 	title := "Command Palette"
 	switch m.overlay {
 	case overlayModels:
@@ -1293,10 +1759,27 @@ func (m *tuiModel) renderOverlay() string {
 	case overlaySessions:
 		title = "Switch Session"
 	case overlayThemes:
-		title = "Select Theme"
+		title = "Select Theme (live preview)"
+	case overlaySettings:
+		title = "Settings"
+	case overlayMCPs:
+		title = "MCP Servers"
+	case overlayConnect:
+		title = "Connect Integration"
+		if m.connectInteg != "" {
+			title = "API Key: " + m.connectInteg
+		}
+	case overlaySkills:
+		title = "Skills"
+	case overlayWorktrees:
+		title = "Manage Worktrees"
+	case overlayTimeline:
+		title = "Session Timeline"
+	case overlayFind:
+		title = "Find in Session"
 	}
 
-	modalW := minInt(60, maxInt(30, m.width-4))
+	modalW := minInt(70, maxInt(34, m.width-4))
 	rowW := modalW - 6
 
 	items := m.overlayItems()

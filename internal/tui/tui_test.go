@@ -94,4 +94,54 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 	if !strings.Contains(thOv, "Select Theme") {
 		t.Fatalf("expected theme picker overlay; got:\n%s", thOv)
 	}
+	// Live theme preview down then Esc rollback
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.themeName != "tokyonight" {
+		t.Fatalf("expected Esc to revert theme to tokyonight, got %q", m.themeName)
+	}
+
+	// Test interactive slash command autocomplete popup
+	m.input.SetValue("/co")
+	m.syncAutocomplete()
+	if m.acMode != acSlash || len(m.acItems) == 0 {
+		t.Fatalf("expected slash autocomplete items for /co")
+	}
+	slashView := m.View()
+	if !strings.Contains(slashView, "Slash Commands") || !strings.Contains(slashView, "/compact") || !strings.Contains(slashView, "/connect") {
+		t.Fatalf("expected rendered slash command popup above prompt; got:\n%s", slashView)
+	}
+
+	// Test @ mention autocomplete popup
+	m.files = []string{"main.go", "go.mod"}
+	m.input.SetValue("check @ma")
+	m.input.CursorEnd()
+	m.syncAutocomplete()
+	if m.acMode != acMention || len(m.acItems) == 0 {
+		t.Fatalf("expected @ mention autocomplete items")
+	}
+	mentionView := m.View()
+	if !strings.Contains(mentionView, "Mentions") || !strings.Contains(mentionView, "@main.go") {
+		t.Fatalf("expected mention popup; got:\n%s", mentionView)
+	}
+	m.input.SetValue("")
+	m.syncAutocomplete()
+
+	// Test ! inline shell mode + /help modal + /status modal
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'!'}})
+	if !m.shellMode || !strings.Contains(m.View(), "SHELL") {
+		t.Fatalf("expected SHELL pill active after typing !")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	m.handleSlashCommand("/help", nil)
+	if m.overlay != overlayInfo || !strings.Contains(m.View(), "Help") || !strings.Contains(m.View(), "/compact") {
+		t.Fatalf("expected styled /help modal")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	m.handleSlashCommand("/settings", nil)
+	if m.overlay != overlaySettings || !strings.Contains(m.View(), "Settings") {
+		t.Fatalf("expected Settings modal")
+	}
 }

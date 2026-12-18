@@ -1,0 +1,337 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+type acMode int
+
+const (
+	acNone acMode = iota
+	acSlash
+	acMention
+)
+
+type slashCmd struct {
+	Name        string
+	Aliases     []string
+	Title       string
+	Description string
+	Category    string
+	Keybind     string
+	HasArgs     bool
+	Custom      bool
+}
+
+type commandItem struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Template    string `json:"template"`
+}
+
+type skillItem struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Location    string `json:"location"`
+}
+
+type mcpStatusEntry struct {
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Status struct {
+		Status string `json:"status"`
+		Error  string `json:"error,omitempty"`
+	} `json:"status"`
+}
+
+type worktreeEntry struct {
+	ProjectID string `json:"projectID"`
+	Directory string `json:"directory"`
+	Strategy  string `json:"strategy,omitempty"`
+}
+
+type integrationEntry struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Methods []string `json:"methods"`
+}
+
+type acItem struct {
+	Display     string
+	Description string
+	Hint        string
+	Value       string
+	HasArgs     bool
+	Custom      bool
+}
+
+var builtinSlashCommands = []slashCmd{
+	{Name: "new", Title: "New session", Description: "Start a new conversation session", Category: "Session", Keybind: "Ctrl+N"},
+	{Name: "sessions", Aliases: []string{"resume", "continue"}, Title: "Switch session", Description: "Browse and switch between sessions", Category: "Session", Keybind: "Ctrl+S"},
+	{Name: "models", Title: "Switch model", Description: "Select AI provider and model", Category: "Agent", Keybind: "Ctrl+M"},
+	{Name: "agents", Title: "Switch agent", Description: "Select active agent (build/plan/explore)", Category: "Agent", Keybind: "Tab"},
+	{Name: "themes", Aliases: []string{"theme"}, Title: "Switch theme", Description: "Preview and switch among 34 UI themes", Category: "System", Keybind: "Ctrl+T"},
+	{Name: "settings", Title: "Open settings", Description: "Configure appearance, session & behavior", Category: "System"},
+	{Name: "connect", Aliases: []string{"login", "auth"}, Title: "Connect integration", Description: "Add API key or connect a provider", Category: "Integration"},
+	{Name: "mcps", Title: "MCP servers", Description: "Inspect Model Context Protocol servers", Category: "Agent"},
+	{Name: "skills", Title: "Skills", Description: "Browse and run SKILL.md instructions", Category: "Prompt"},
+	{Name: "worktrees", Title: "Manage workspaces", Description: "Create and list git worktrees", Category: "Session"},
+	{Name: "cd", Title: "Change directory", Description: "Change active working directory", Category: "Session", HasArgs: true},
+	{Name: "rename", Title: "Rename session", Description: "Rename current session title", Category: "Session", HasArgs: true},
+	{Name: "fork", Title: "Fork session", Description: "Branch current conversation into a new fork", Category: "Session"},
+	{Name: "compact", Title: "Compact session", Description: "Summarize & compact session context", Category: "Session"},
+	{Name: "undo", Title: "Undo previous message", Description: "Revert the last user/assistant turn", Category: "Session"},
+	{Name: "redo", Title: "Redo", Description: "Restore the reverted turn", Category: "Session"},
+	{Name: "timeline", Title: "Jump to message", Description: "Jump to any turn in this session", Category: "Session"},
+	{Name: "find", Title: "Find in session", Description: "Search messages in current transcript", Category: "Session"},
+	{Name: "copy", Title: "Copy response", Description: "Copy last assistant response to clipboard", Category: "Session"},
+	{Name: "export", Title: "Export session", Description: "Export session transcript to JSON file", Category: "Session"},
+	{Name: "variants", Aliases: []string{"thinking", "effort"}, Title: "Toggle thinking", Description: "Toggle reasoning & thinking output", Category: "Agent"},
+	{Name: "sidebar", Title: "Toggle sidebar", Description: "Show or hide right info sidebar", Category: "Session", Keybind: "Ctrl+B"},
+	{Name: "usage", Title: "View usage", Description: "Inspect token usage and cost breakdown", Category: "Agent"},
+	{Name: "status", Title: "View status", Description: "Inspect server, model, auth & MCP status", Category: "System"},
+	{Name: "debug", Title: "View debug info", Description: "Show environment paths and runtime info", Category: "System"},
+	{Name: "reload", Title: "Reload config", Description: "Reload server configuration & agents", Category: "System"},
+	{Name: "pair", Aliases: []string{"web"}, Title: "Pair device", Description: "Generate one-time browser pairing URL", Category: "System"},
+	{Name: "clear", Title: "Clear view", Description: "Clear screen transcript or start fresh", Category: "Session"},
+	{Name: "help", Title: "Help", Description: "Show keybinds and all slash commands", Category: "System", Keybind: "?"},
+	{Name: "exit", Aliases: []string{"quit", "q"}, Title: "Exit", Description: "Quit DZ HARNESS", Category: "System", Keybind: "Ctrl+C"},
+}
+
+func allSlashCommands(custom []commandItem) []slashCmd {
+	out := make([]slashCmd, 0, len(builtinSlashCommands)+len(custom))
+	out = append(out, builtinSlashCommands...)
+	seen := map[string]bool{}
+	for _, b := range builtinSlashCommands {
+		seen[b.Name] = true
+	}
+	for _, c := range custom {
+		if c.Name == "" || seen[c.Name] {
+			continue
+		}
+		desc := c.Description
+		if desc == "" {
+			desc = "Custom workspace command"
+		}
+		out = append(out, slashCmd{
+			Name:        c.Name,
+			Title:       c.Name,
+			Description: desc,
+			Category:    "Custom",
+			Custom:      true,
+		})
+	}
+	return out
+}
+
+func filterSlashCommands(query string, custom []commandItem) []acItem {
+	q := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(query, "/")))
+	all := allSlashCommands(custom)
+	var prefixHits, fuzzyHits []acItem
+	for _, c := range all {
+		matchedName := ""
+		score := 0
+		if q == "" {
+			score = 1
+		} else if strings.HasPrefix(c.Name, q) {
+			score = 3
+		} else {
+			for _, al := range c.Aliases {
+				if strings.HasPrefix(al, q) {
+					score = 3
+					matchedName = al
+					break
+				}
+			}
+		}
+		if score == 0 && q != "" {
+			hay := strings.ToLower(c.Name + " " + strings.Join(c.Aliases, " ") + " " + c.Title + " " + c.Description)
+			if strings.Contains(hay, q) {
+				score = 1
+			}
+		}
+		if score == 0 {
+			continue
+		}
+		disp := "/" + c.Name
+		if matchedName != "" && matchedName != c.Name {
+			disp = "/" + matchedName
+		}
+		hint := c.Keybind
+		if c.Custom {
+			hint = "custom"
+		} else if c.HasArgs && hint == "" {
+			hint = "<arg>"
+		}
+		it := acItem{
+			Display:     disp,
+			Description: c.Description,
+			Hint:        hint,
+			Value:       c.Name,
+			HasArgs:     c.HasArgs,
+			Custom:      c.Custom,
+		}
+		if score >= 3 {
+			prefixHits = append(prefixHits, it)
+		} else {
+			fuzzyHits = append(fuzzyHits, it)
+		}
+	}
+	res := append(prefixHits, fuzzyHits...)
+	if len(res) > 12 {
+		res = res[:12]
+	}
+	return res
+}
+
+func findSlashCommand(name string, custom []commandItem) *slashCmd {
+	target := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "/"))
+	for _, c := range allSlashCommands(custom) {
+		if c.Name == target {
+			cc := c
+			return &cc
+		}
+		for _, al := range c.Aliases {
+			if al == target {
+				cc := c
+				return &cc
+			}
+		}
+	}
+	return nil
+}
+
+func filterMentionItems(query string, files []string, agents []string, skills []skillItem) []acItem {
+	q := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(query, "@")))
+	var out []acItem
+	for _, ag := range agents {
+		if q == "" || strings.Contains(strings.ToLower(ag), q) {
+			out = append(out, acItem{Display: "@" + ag, Description: "agent", Hint: "agent", Value: ag})
+		}
+	}
+	for _, sk := range skills {
+		if q == "" || strings.Contains(strings.ToLower(sk.Name+" "+sk.Description), q) {
+			out = append(out, acItem{Display: "@" + sk.Name, Description: sk.Description, Hint: "skill", Value: sk.Name})
+		}
+	}
+	for _, f := range files {
+		if q == "" || strings.Contains(strings.ToLower(f), q) {
+			out = append(out, acItem{Display: "@" + f, Description: "file", Hint: "file", Value: f})
+		}
+		if len(out) >= 12 {
+			break
+		}
+	}
+	if len(out) > 12 {
+		out = out[:12]
+	}
+	return out
+}
+
+func renderAutocompletePopup(w int, pal Palette, mode acMode, items []acItem, selected int) string {
+	innerW := w - 4
+	if innerW < 24 {
+		innerW = 24
+	}
+	maxShow := 8
+	if len(items) == 0 {
+		emptyMsg := "No matching commands"
+		if mode == acMention {
+			emptyMsg = "No matching files, agents, or skills"
+		}
+		body := lipgloss.NewStyle().Foreground(pal.TextMuted).Padding(0, 1).Render(emptyMsg)
+		return lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(pal.Border).
+			Background(pal.BgPanel).
+			Width(w - 2).
+			Render(body)
+	}
+	if selected < 0 {
+		selected = 0
+	}
+	if selected >= len(items) {
+		selected = len(items) - 1
+	}
+	start := 0
+	if selected >= maxShow {
+		start = selected - maxShow + 1
+	}
+	end := minInt(len(items), start+maxShow)
+
+	nameColW := 16
+	if innerW < 45 {
+		nameColW = 12
+	}
+
+	var rows []string
+	for i := start; i < end; i++ {
+		it := items[i]
+		nameTxt := truncateStr(it.Display, nameColW)
+		paddedName := nameTxt + strings.Repeat(" ", maxInt(1, nameColW-len(nameTxt)+1))
+		hintW := 0
+		if it.Hint != "" {
+			hintW = len(it.Hint) + 2
+		}
+		descAvail := innerW - len(paddedName) - hintW - 2
+		descTxt := ""
+		if descAvail > 4 {
+			descTxt = truncateStr(it.Description, descAvail)
+		}
+		gap := maxInt(1, innerW-len(paddedName)-len(descTxt)-hintW-2)
+		rowContent := paddedName + descTxt + strings.Repeat(" ", gap) + it.Hint
+
+		if i == selected {
+			rows = append(rows, lipgloss.NewStyle().
+				Background(pal.Primary).
+				Foreground(pal.Bg).
+				Bold(true).
+				Width(innerW).
+				Padding(0, 1).
+				Render(truncateStr(rowContent, innerW-2)))
+		} else {
+			line := lipgloss.NewStyle().Foreground(pal.Primary).Bold(true).Render(paddedName) +
+				lipgloss.NewStyle().Foreground(pal.TextMuted).Render(descTxt+strings.Repeat(" ", gap))
+			if it.Hint != "" {
+				line += lipgloss.NewStyle().Foreground(pal.Secondary).Render(it.Hint)
+			}
+			rows = append(rows, lipgloss.NewStyle().
+				Background(pal.BgPanel).
+				Width(innerW).
+				Padding(0, 1).
+				Render(line))
+		}
+	}
+
+	hdrText := "Slash Commands"
+	if mode == acMention {
+		hdrText = "Mentions (@file / @agent / @skill)"
+	}
+	footerText := fmt.Sprintf("%d/%d  •  ↑↓ move  •  Tab complete  •  Enter run  •  Esc dismiss", selected+1, len(items))
+	header := lipgloss.NewStyle().Foreground(pal.TextMuted).Padding(0, 1).Render(hdrText)
+	footer := lipgloss.NewStyle().Foreground(pal.TextMuted).Padding(0, 1).Render(truncateStr(footerText, innerW-2))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(pal.BorderActive).
+		Background(pal.BgPanel).
+		Width(w - 2).
+		Render(header + "\n" + strings.Join(rows, "\n") + "\n" + footer)
+}
+
+func renderInfoModal(title, body, footer string, totalW int, pal Palette) string {
+	modalW := minInt(68, maxInt(34, totalW-4))
+	tView := lipgloss.NewStyle().Foreground(pal.Primary).Bold(true).Render(title)
+	bView := lipgloss.NewStyle().Foreground(pal.Text).Render(body)
+	fView := lipgloss.NewStyle().Foreground(pal.TextMuted).Render(footer)
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(pal.Primary).
+		Background(pal.BgPanel).
+		Padding(1, 2).
+		Width(modalW).
+		Render(tView + "\n\n" + bView + "\n\n" + fView)
+}

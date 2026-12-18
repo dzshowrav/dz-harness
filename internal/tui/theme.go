@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"strings"
+
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/dzshowrav/dz-harness/internal/assets"
@@ -111,4 +113,41 @@ var miniLogoRight = []string{
 	"█▀▀█",
 	"█__█",
 	"▀▀▀▀",
+}
+
+// renderLogo renders OpenCode's two-tone 3D shadowed pixel logo (`_`, `^`, `~` shadow markers).
+func renderLogo(pal Palette, mini bool) string {
+	leftLines, rightLines := logoLeft, logoRight
+	if mini {
+		leftLines, rightLines = miniLogoLeft, miniLogoRight
+	}
+	renderHalf := func(row string, fg, shadow lipgloss.Color) string {
+		fgOnly := lipgloss.NewStyle().Foreground(fg)
+		bgShadow := lipgloss.NewStyle().Background(shadow)
+		halfTop := lipgloss.NewStyle().Foreground(fg).Background(shadow)
+		shadowOnly := lipgloss.NewStyle().Foreground(shadow)
+		var out strings.Builder
+		for _, r := range row {
+			switch r {
+			case '_':
+				out.WriteString(bgShadow.Render(" "))
+			case '^':
+				out.WriteString(halfTop.Render("▀"))
+			case '~':
+				out.WriteString(shadowOnly.Render("▀"))
+			case ' ':
+				out.WriteByte(' ')
+			default:
+				out.WriteString(fgOnly.Render(string(r)))
+			}
+		}
+		return out.String()
+	}
+	rows := make([]string, len(leftLines))
+	for i := range leftLines {
+		l := renderHalf(leftLines[i], pal.TextMuted, pal.BgElement)
+		r := renderHalf(rightLines[i], pal.Text, pal.Border)
+		rows[i] = l + " " + r
+	}
+	return strings.Join(rows, "\n")
 }
