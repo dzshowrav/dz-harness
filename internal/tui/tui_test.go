@@ -183,20 +183,15 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		t.Fatalf("expected dynamic slash command count (31 commands) on home screen; got:\n%s", home)
 	}
 
-	// Tall terminal shows every single slash command at once
+	// Tall terminal keeps the floating popup compact (8 rows) while keeping all 31 commands scrollable
 	m.input.SetValue("/")
 	m.syncAutocomplete()
 	if len(m.acItems) != wantTotal {
 		t.Fatalf("expected %d slash commands, got %d", wantTotal, len(m.acItems))
 	}
 	tallView := m.View()
-	if !strings.Contains(tallView, "Slash Commands (31)") || !strings.Contains(tallView, "1/31") {
-		t.Fatalf("expected all 31 commands header & counter on tall screen; got:\n%s", tallView)
-	}
-	for _, cmd := range []string{"/new", "/compact", "/undo", "/redo", "/pair", "/reload", "/clear", "/help", "/exit", "/deploy"} {
-		if !strings.Contains(tallView, cmd) {
-			t.Fatalf("expected %s visible in tall slash menu", cmd)
-		}
+	if !strings.Contains(tallView, "Slash Commands (1–8 of 31) ▼") || !strings.Contains(tallView, "1/31") {
+		t.Fatalf("expected compact 8-row slash popup header & counter on tall screen; got:\n%s", tallView)
 	}
 	// Sidebar remains intact when slash popup opens on wide terminal
 	if !strings.Contains(tallView, "THEME") {

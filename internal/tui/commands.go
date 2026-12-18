@@ -238,6 +238,8 @@ func filterMentionItems(query string, files []string, agents []string, skills []
 	return out
 }
 
+const acMaxVisibleRows = 8
+
 func renderAutocompletePopup(w, maxH int, pal Palette, mode acMode, items []acItem, selected int) string {
 	if w < 28 {
 		w = 28
@@ -248,10 +250,7 @@ func renderAutocompletePopup(w, maxH int, pal Palette, mode acMode, items []acIt
 	if rowW < 20 {
 		rowW = 20
 	}
-	maxShow := maxH - 4
-	if maxShow < 1 {
-		maxShow = 1
-	}
+	maxShow := minInt(acMaxVisibleRows, maxInt(1, maxH-4))
 	if len(items) == 0 {
 		emptyMsg := "No matching commands"
 		if mode == acMention {

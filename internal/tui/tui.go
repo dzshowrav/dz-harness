@@ -643,13 +643,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case "pgup", "ctrl+u":
 				if len(m.acItems) > 0 {
-					step := maxInt(1, m.viewport.Height-4)
+					step := minInt(acMaxVisibleRows, maxInt(1, m.viewport.Height-4))
 					m.acIndex = maxInt(0, m.acIndex-step)
 				}
 				return m, nil
 			case "pgdown":
 				if len(m.acItems) > 0 {
-					step := maxInt(1, m.viewport.Height-4)
+					step := minInt(acMaxVisibleRows, maxInt(1, m.viewport.Height-4))
 					m.acIndex = minInt(len(m.acItems)-1, m.acIndex+step)
 				}
 				return m, nil
