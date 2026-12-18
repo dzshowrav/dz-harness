@@ -1173,10 +1173,19 @@ func (m *tuiModel) View() string {
 	if m.branch != "" {
 		dirLabel += " (" + m.branch + ")"
 	}
-	hdrLeft := lipgloss.NewStyle().Bold(true).Foreground(m.pal.Bg).Background(m.pal.Primary).Padding(0, 1).Render(version.Brand) +
-		" " + lipgloss.NewStyle().Bold(true).Foreground(m.pal.Text).Render(truncateStr(title, maxInt(10, totalW-len(dirLabel)-18)))
+	innerW := totalW - 2
+	if innerW < 20 {
+		innerW = 20
+	}
+	brandBadge := lipgloss.NewStyle().Bold(true).Foreground(m.pal.Bg).Background(m.pal.Primary).Padding(0, 1).Render(version.Brand)
+	dirLabel = truncateStr(dirLabel, maxInt(8, innerW/3))
 	hdrRight := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(dirLabel)
-	gap := totalW - lipgloss.Width(hdrLeft) - lipgloss.Width(hdrRight) - 2
+	availTitle := innerW - lipgloss.Width(brandBadge) - lipgloss.Width(hdrRight) - 2
+	if availTitle < 4 {
+		availTitle = 4
+	}
+	hdrLeft := brandBadge + " " + lipgloss.NewStyle().Bold(true).Foreground(m.pal.Text).Render(truncateStr(title, availTitle))
+	gap := innerW - lipgloss.Width(hdrLeft) - lipgloss.Width(hdrRight)
 	if gap < 1 {
 		gap = 1
 	}

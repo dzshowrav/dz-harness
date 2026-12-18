@@ -20,6 +20,11 @@ func TestEmbeddedAssetsAndThemes(t *testing.T) {
 	if _, ok := themes["opencode"]; !ok {
 		t.Fatalf("expected opencode theme in LoadThemes()")
 	}
+	for name, th := range themes {
+		if th.Text == "" || th.Primary == "" || th.Bg == th.Text || th.Text == "#000000" {
+			t.Fatalf("theme %s has invalid/unreadable colors: %+v", name, th)
+		}
+	}
 
 	audioEntries, err := fs.ReadDir(Embedded, "audio")
 	if err != nil {

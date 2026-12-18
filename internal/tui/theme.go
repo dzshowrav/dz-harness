@@ -76,6 +76,12 @@ func paletteForTheme(name string) Palette {
 	pal.Success = pick(pal.Success, t.Success)
 	pal.Warning = pick(pal.Warning, t.Warning)
 	pal.Error = pick(pal.Error, t.Error)
+	if pal.Text == pal.Bg {
+		pal.Text = lipgloss.Color("#eeeeee")
+	}
+	if pal.TextMuted == "#444444" || pal.TextMuted == pal.Bg {
+		pal.TextMuted = lipgloss.Color("#888888")
+	}
 	return pal
 }
 
