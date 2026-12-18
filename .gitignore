@@ -1,0 +1,14 @@
+# Compiled binaries and build artifacts
+/dz-harness
+/dz-harness.exe
+/dist/
+*.exe
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+*.heapsnapshot
+
+# Local agent/environment config
+/AGENTS.md
+/CLAUDE.md

@@ -1,0 +1,1058 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime/pprof"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dzshowrav/dz-harness/internal/agent"
+	"github.com/dzshowrav/dz-harness/internal/config"
+	"github.com/dzshowrav/dz-harness/internal/db"
+	"github.com/dzshowrav/dz-harness/internal/mcp"
+	"github.com/dzshowrav/dz-harness/internal/models"
+	"github.com/dzshowrav/dz-harness/internal/paths"
+	"github.com/dzshowrav/dz-harness/internal/plugin"
+	"github.com/dzshowrav/dz-harness/internal/provider"
+	"github.com/dzshowrav/dz-harness/internal/tools"
+	"github.com/dzshowrav/dz-harness/internal/version"
+)
+
+// Event represents an SSE event emitted on /api/event.
+type Event struct {
+	ID       string            `json:"id"`
+	Type     string            `json:"type"`
+	Created  int64             `json:"created"`
+	Location *db.LocationRef   `json:"location,omitempty"`
+	Data     map[string]any    `json:"data"`
+}
+
+// Options configures the HTTP API server.
+type Options struct {
+	Mode     string // "default", "service", "stdio"
+	Hostname string
+	Port     int
+	Cors     []string
+	Password string
+	Global   paths.Global
+	Store    *db.Store
+	RegFile  string
+	ServiceID string
+}
+
+// Server hosts OpenCode's v2 HTTP API and session execution engine.
+type Server struct {
+	Opts     Options
+	Auth     AuthConfig
+	URL      string
+	listener net.Listener
+	httpSrv  *http.Server
+	llm      *provider.Client
+
+	mu       sync.RWMutex
+	subs     map[chan Event]struct{}
+	active   map[string]context.CancelFunc
+	pairing  map[string]int64
+	machines map[string]int64
+}
+
+// Start creates and starts listening on the HTTP v2 API server.
+func Start(opts Options) (*Server, error) {
+	if opts.Hostname == "" {
+		opts.Hostname = "127.0.0.1"
+	}
+	if opts.Password == "" {
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		opts.Password = base64.RawURLEncoding.EncodeToString(b)
+	}
+	addr := net.JoinHostPort(opts.Hostname, strconv.Itoa(opts.Port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	boundAddr := ln.Addr().String()
+	srvURL := "http://" + boundAddr
+	if strings.HasPrefix(opts.Hostname, "0.0.0.0") {
+		_, p, _ := net.SplitHostPort(boundAddr)
+		srvURL = "http://127.0.0.1:" + p
+	}
+
+	s := &Server{
+		Opts:     opts,
+		Auth:     AuthConfig{Username: "opencode", Password: opts.Password},
+		URL:      srvURL,
+		listener: ln,
+		llm:      provider.NewClient(),
+		subs:     map[chan Event]struct{}{},
+		active:   map[string]context.CancelFunc{},
+		pairing:  map[string]int64{},
+		machines: map[string]int64{},
+	}
+	mux := http.NewServeMux()
+	s.registerRoutes(mux)
+	s.httpSrv = &http.Server{Handler: s.middleware(mux)}
+
+	go func() {
+		_ = s.httpSrv.Serve(ln)
+	}()
+
+	if opts.RegFile != "" {
+		if err := s.writeRegistration(); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// Close shuts down the server and cleans up registration if owned.
+func (s *Server) Close() error {
+	if s.Opts.RegFile != "" {
+		if reg, err := ReadRegistration(s.Opts.RegFile); err == nil && reg != nil && reg.ID == s.Opts.ServiceID {
+			_ = os.Remove(s.Opts.RegFile)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return s.httpSrv.Shutdown(ctx)
+}
+
+func (s *Server) writeRegistration() error {
+	if err := os.MkdirAll(filepath.Dir(s.Opts.RegFile), 0o755); err != nil {
+		return err
+	}
+	reg := RegistrationInfo{
+		ID:       s.Opts.ServiceID,
+		Version:  version.Version,
+		URL:      s.URL,
+		PID:      os.Getpid(),
+		Password: s.Opts.Password,
+	}
+	b, _ := json.Marshal(reg)
+	tmp := s.Opts.RegFile + "." + s.Opts.ServiceID + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.Opts.RegFile)
+}
+
+func (s *Server) publish(evt Event) {
+	if evt.ID == "" {
+		evt.ID = db.NewID("evt")
+	}
+	if evt.Created == 0 {
+		evt.Created = time.Now().UnixMilli()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for ch := range s.subs {
+		select {
+		case ch <- evt:
+		default:
+		}
+	}
+}
+
+func (s *Server) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			for _, allowed := range s.Opts.Cors {
+				if allowed == origin || allowed == "*" {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
+					w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Opencode-Directory")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+					break
+				}
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/auth/connect/") {
+			if !s.Auth.Authorized(r) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="opencode"`)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func requestDirectory(r *http.Request) string {
+	if d := r.URL.Query().Get("directory"); d != "" {
+		return d
+	}
+	if h := r.Header.Get("x-opencode-directory"); h != "" {
+		if dec, err := url.QueryUnescape(h); err == nil {
+			return dec
+		}
+		return h
+	}
+	wd, _ := os.Getwd()
+	return wd
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func (s *Server) registerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>DZ HARNESS — OpenCode v%s</title></head><body><h1>DZ HARNESS (OpenCode v%s)</h1><p>API Server running at %s</p><p><a href=\"/openapi.json\">OpenAPI Spec</a></p></body></html>", version.Version, version.Version, s.URL)
+	})
+
+	mux.HandleFunc("/openapi.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(OpenAPISpec(s.URL))
+	})
+
+	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
+		hn, _ := os.Hostname()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"version":      version.Version,
+			"pid":          os.Getpid(),
+			"hostname":     hn,
+			"urls":         []string{s.URL},
+			"paths":        map[string]string{"tmp": s.Opts.Global.Tmp},
+			"capabilities": map[string]bool{"persistentPty": true},
+		})
+	})
+
+	mux.HandleFunc("/api/pair", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			return
+		}
+		b := make([]byte, 16)
+		_, _ = rand.Read(b)
+		code := hex.EncodeToString(b)
+		expiresIn := int64(300)
+		s.mu.Lock()
+		s.pairing[code] = time.Now().Unix() + expiresIn
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"code": code, "expires_in": expiresIn})
+	})
+
+	mux.HandleFunc("/auth/connect/", func(w http.ResponseWriter, r *http.Request) {
+		code := strings.TrimPrefix(r.URL.Path, "/auth/connect/")
+		if strings.Contains(r.Header.Get("Accept"), "text/html") {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, "/#pair="+url.QueryEscape(code), http.StatusFound)
+			return
+		}
+		s.mu.Lock()
+		exp, ok := s.pairing[code]
+		if ok {
+			delete(s.pairing, code)
+		}
+		s.mu.Unlock()
+		if !ok || time.Now().Unix() > exp {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Pairing link expired or already used"})
+			return
+		}
+		tok := s.Auth.IssueSessionToken(time.Now())
+		writeJSON(w, http.StatusOK, map[string]any{"token": tok})
+	})
+
+	mux.HandleFunc("/api/event", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+
+		ch := make(chan Event, 64)
+		s.mu.Lock()
+		s.subs[ch] = struct{}{}
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			delete(s.subs, ch)
+			s.mu.Unlock()
+		}()
+
+		// Send initial connected heartbeat event so clients waiting on first stream item unblock immediately.
+		initEvt := Event{ID: db.NewID("evt"), Type: "server.connected", Created: time.Now().UnixMilli(), Data: map[string]any{}}
+		b, _ := json.Marshal(initEvt)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		flusher.Flush()
+
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case evt := <-ch:
+				eb, _ := json.Marshal(evt)
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", eb)
+				flusher.Flush()
+			case <-ticker.C:
+				_, _ = fmt.Fprintf(w, ": heartbeat\n\n")
+				flusher.Flush()
+			}
+		}
+	})
+
+	mux.HandleFunc("/api/location", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		pid, worktree, vcs, _ := s.Opts.Store.ResolveProjectID(dir)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"directory": dir,
+			"worktree":  worktree,
+			"project": map[string]any{
+				"id":       pid,
+				"worktree": worktree,
+				"vcs":      vcs,
+				"name":     filepath.Base(worktree),
+			},
+		})
+	})
+
+	mux.HandleFunc("/api/location/reload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		writeJSON(w, http.StatusOK, config.DiscoverConfigEntries(s.Opts.Global, dir))
+	})
+
+	mux.HandleFunc("/api/config/shell", func(w http.ResponseWriter, r *http.Request) {
+		sh := os.Getenv("SHELL")
+		if sh == "" {
+			sh = "sh"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": []string{sh}})
+	})
+
+	mux.HandleFunc("/api/agent", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"location": db.LocationRef{Directory: dir},
+			"data":     agent.BuiltinAgents(dir, s.Opts.Global.Home),
+		})
+	})
+
+	mux.HandleFunc("/api/agent/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/agent/")
+		dir := requestDirectory(r)
+		for _, a := range agent.BuiltinAgents(dir, s.Opts.Global.Home) {
+			if a.ID == id {
+				writeJSON(w, http.StatusOK, a)
+				return
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Agent not found"})
+	})
+
+	mux.HandleFunc("/api/model", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"location": db.LocationRef{Directory: dir},
+			"data":     models.ActiveModels(cfg),
+		})
+	})
+
+	mux.HandleFunc("/api/model/default", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
+			parts := strings.SplitN(m, "/", 2)
+			writeJSON(w, http.StatusOK, db.ModelRef{ProviderID: parts[0], ID: parts[1]})
+			return
+		}
+		list := models.ActiveModels(cfg)
+		if len(list) > 0 {
+			writeJSON(w, http.StatusOK, db.ModelRef{ProviderID: list[0].ProviderID, ID: list[0].ID})
+			return
+		}
+		writeJSON(w, http.StatusOK, db.ModelRef{ProviderID: "opencode", ID: "big-pickle"})
+	})
+
+	mux.HandleFunc("/api/provider", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		list := models.ActiveModels(cfg)
+		seen := map[string]bool{}
+		provs := []map[string]any{}
+		for _, m := range list {
+			if !seen[m.ProviderID] {
+				seen[m.ProviderID] = true
+				provs = append(provs, map[string]any{"id": m.ProviderID, "name": m.ProviderID})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"location": db.LocationRef{Directory: dir}, "data": provs})
+	})
+
+	mux.HandleFunc("/api/integration", func(w http.ResponseWriter, r *http.Request) {
+		type connEntry struct {
+			Type   string `json:"type"`
+			Name   string `json:"name,omitempty"`
+			ID     string `json:"id,omitempty"`
+			Label  string `json:"label,omitempty"`
+			Active bool   `json:"active,omitempty"`
+		}
+		type integEntry struct {
+			ID          string      `json:"id"`
+			Name        string      `json:"name"`
+			Connections []connEntry `json:"connections"`
+		}
+		creds, _ := s.Opts.Store.ListCredentials()
+		byInteg := map[string][]connEntry{}
+		for _, c := range creds {
+			byInteg[c.IntegrationID] = append(byInteg[c.IntegrationID], connEntry{
+				Type:   "credential",
+				ID:     c.ID,
+				Label:  c.Label,
+				Active: c.Active,
+			})
+		}
+		out := []integEntry{}
+		for _, ki := range models.KnownEnvIntegrations() {
+			conns := append([]connEntry{}, byInteg[ki.ID]...)
+			for _, envName := range ki.EnvVars {
+				if os.Getenv(envName) != "" {
+					conns = append(conns, connEntry{Type: "env", Name: envName})
+				}
+			}
+			out = append(out, integEntry{
+				ID:          ki.ID,
+				Name:        ki.Name,
+				Connections: conns,
+			})
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	mux.HandleFunc("/api/credential", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			list, err := s.Opts.Store.ListCredentials()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPost:
+			var rec db.CredentialRecord
+			if err := json.NewDecoder(r.Body).Decode(&rec); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			created, conflict, err := s.Opts.Store.CreateCredential(rec)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if conflict {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "Credential already exists"})
+				return
+			}
+			writeJSON(w, http.StatusOK, created)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
+	})
+
+	mux.HandleFunc("/api/credential/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/credential/")
+		if strings.HasSuffix(rest, "/activate") && r.Method == http.MethodPost {
+			id := strings.TrimSuffix(rest, "/activate")
+			if err := s.Opts.Store.ActivateCredential(id); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		if r.Method == http.MethodDelete {
+			if err := s.Opts.Store.DeleteCredential(rest); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+	})
+
+	mux.HandleFunc("/api/mcp", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"location": db.LocationRef{Directory: dir},
+			"data":     mcp.ListFromConfig(cfg),
+		})
+	})
+
+	mux.HandleFunc("/api/plugin", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"location": db.LocationRef{Directory: dir},
+			"data":     plugin.ListPlugins(cfg, dir),
+		})
+	})
+
+	mux.HandleFunc("/api/debug/heap-dump", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			return
+		}
+		var body struct {
+			Directory string `json:"directory"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		dir := body.Directory
+		if dir == "" {
+			dir = s.Opts.Global.Log
+		}
+		_ = os.MkdirAll(dir, 0o755)
+		ts := time.Now().UTC().Format("2006-01-02T150405Z")
+		outPath := filepath.Join(dir, fmt.Sprintf("heap-%d-%s.heapsnapshot", os.Getpid(), ts))
+		f, err := os.Create(outPath)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		_ = pprof.WriteHeapProfile(f)
+		_ = f.Close()
+		writeJSON(w, http.StatusOK, map[string]any{"path": outPath})
+	})
+
+	mux.HandleFunc("/api/experimental/session/stats", func(w http.ResponseWriter, r *http.Request) {
+		from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
+		to, _ := strconv.ParseInt(r.URL.Query().Get("to"), 10, 64)
+		project := r.URL.Query().Get("project")
+		toolsMode := r.URL.Query().Get("tools")
+		stats, err := s.Opts.Store.ComputeSessionStats(from, to, project, toolsMode)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, stats)
+	})
+
+	mux.HandleFunc("/api/experimental/session/import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			return
+		}
+		var payload struct {
+			Info     db.SessionInfo      `json:"info"`
+			Messages []db.SessionMessage `json:"messages"`
+			Location db.LocationRef      `json:"location"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		imp, conflict, err := s.Opts.Store.ImportSession(db.SessionExport{Info: payload.Info, Messages: payload.Messages}, payload.Location.Directory)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if conflict {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "Session already exists"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": imp})
+	})
+
+	mux.HandleFunc("/api/experimental/session/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/experimental/session/")
+		if strings.HasSuffix(rest, "/export") {
+			sid := strings.TrimSuffix(rest, "/export")
+			sanitize := r.URL.Query().Get("sanitize") == "true"
+			exp, err := s.Opts.Store.ExportSession(sid, sanitize)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if exp == nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+				return
+			}
+			writeJSON(w, http.StatusOK, exp)
+			return
+		}
+		if strings.HasSuffix(rest, "/wait") {
+			writeJSON(w, http.StatusOK, map[string]any{"idle": true})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
+	})
+
+	mux.HandleFunc("/api/experimental/job", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, []any{})
+	})
+
+	mux.HandleFunc("/api/experimental/machine", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		exp, _ := cfg["experimental"].(map[string]any)
+		enabled := false
+		if exp != nil {
+			enabled, _ = exp["machines"].(bool)
+		}
+		if strings.Contains(os.Getenv("OPENCODE_FLAGS"), "machines") {
+			enabled = true
+		}
+		if !enabled {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "Machines are experimental and disabled on this server. Turn them on with OPENCODE_FLAGS=machines or experimental.machines: true in your config.",
+			})
+			return
+		}
+		list, err := s.Opts.Store.ListMachines()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			dir := r.URL.Query().Get("directory")
+			proj := r.URL.Query().Get("project")
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			topLevel := r.URL.Query().Get("parentID") == "null"
+			list, err := s.Opts.Store.ListSessions(proj, dir, topLevel, limit)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"data": list, "cursor": map[string]any{"next": nil}})
+		case http.MethodPost:
+			var body struct {
+				ID       string          `json:"id"`
+				Title    string          `json:"title"`
+				Agent    string          `json:"agent"`
+				Model    *db.ModelRef    `json:"model"`
+				ParentID *string         `json:"parentID"`
+				Archived bool            `json:"archived"`
+				Location *db.LocationRef `json:"location"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			dir := requestDirectory(r)
+			if body.Location != nil && body.Location.Directory != "" {
+				dir = body.Location.Directory
+			}
+			ses, err := s.Opts.Store.CreateSession(body.ID, dir, body.Title, body.Agent, body.Model, body.ParentID, body.Archived)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, ses)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
+	})
+
+	mux.HandleFunc("/api/session/active", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		active := map[string]bool{}
+		for id := range s.active {
+			active[id] = true
+		}
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusOK, active)
+	})
+
+	mux.HandleFunc("/api/session/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/session/")
+		parts := strings.Split(rest, "/")
+		sid := parts[0]
+		if sid == "" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+			return
+		}
+		if len(parts) == 1 {
+			switch r.Method {
+			case http.MethodGet:
+				ses, err := s.Opts.Store.GetSession(sid)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				if ses == nil {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+					return
+				}
+				writeJSON(w, http.StatusOK, ses)
+			case http.MethodPatch:
+				var body struct {
+					Title    *string      `json:"title"`
+					Archived *bool        `json:"archived"`
+					Agent    *string      `json:"agent"`
+					Model    *db.ModelRef `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if err := s.Opts.Store.UpdateSession(sid, body.Title, body.Archived, body.Agent, body.Model); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				ses, _ := s.Opts.Store.GetSession(sid)
+				writeJSON(w, http.StatusOK, ses)
+			case http.MethodDelete:
+				if err := s.Opts.Store.DeleteSession(sid); err != nil {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			}
+			return
+		}
+
+		sub := parts[1]
+		switch sub {
+		case "message":
+			msgs, err := s.Opts.Store.ListMessages(sid, r.URL.Query().Get("order") == "desc", 200)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"data": msgs, "cursor": map[string]any{"next": nil}})
+		case "agent":
+			var body struct {
+				Agent string `json:"agent"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = s.Opts.Store.UpdateSession(sid, nil, nil, &body.Agent, nil)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		case "model":
+			var body struct {
+				Model db.ModelRef `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = s.Opts.Store.UpdateSession(sid, nil, nil, nil, &body.Model)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		case "interrupt":
+			s.mu.RLock()
+			cancel, ok := s.active[sid]
+			s.mu.RUnlock()
+			if ok {
+				cancel()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		case "prompt":
+			var body struct {
+				ID   string `json:"id"`
+				Text string `json:"text"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			msgID := body.ID
+			if msgID == "" {
+				msgID = db.NewID("msg")
+			}
+			ses, err := s.Opts.Store.GetSession(sid)
+			if err != nil || ses == nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+				return
+			}
+			_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+				ID:        msgID,
+				SessionID: sid,
+				Type:      "user",
+				Text:      body.Text,
+				Content:   []db.SessionPart{{Type: "text", Text: body.Text}},
+			})
+			created := time.Now().UnixMilli()
+			go s.runPromptLoop(ses, msgID, body.Text)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":   msgID,
+				"time": map[string]any{"created": created},
+			})
+		case "permission", "form", "inbox":
+			writeJSON(w, http.StatusOK, []any{})
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
+		}
+	})
+
+	// Basic FS & VCS endpoints for API parity.
+	mux.HandleFunc("/api/fs/list", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		items := make([]map[string]any, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, map[string]any{
+				"name": e.Name(),
+				"path": filepath.Join(dir, e.Name()),
+				"type": map[bool]string{true: "directory", false: "file"}[e.IsDir()],
+			})
+		}
+		writeJSON(w, http.StatusOK, items)
+	})
+
+	mux.HandleFunc("/api/vcs", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		out, err := exec.Command("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"branch": nil})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"branch": strings.TrimSpace(string(out))})
+	})
+
+	mux.HandleFunc("/api/form", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"location": db.LocationRef{Directory: requestDirectory(r)}, "data": []any{}})
+	})
+}
+
+func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.active[ses.ID] = cancel
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.active, ses.ID)
+		s.mu.Unlock()
+		cancel()
+	}()
+
+	loc := &db.LocationRef{Directory: ses.Location.Directory}
+	s.publish(Event{Type: "session.inbox.delivered", Location: loc, Data: map[string]any{"sessionID": ses.ID, "inboxID": promptID}})
+	s.publish(Event{Type: "session.execution.started", Location: loc, Data: map[string]any{"sessionID": ses.ID}})
+
+	cfg := config.MergedConfig(s.Opts.Global, ses.Location.Directory)
+	providerID, modelID := "opencode", "big-pickle"
+	if ses.Model != nil && ses.Model.ProviderID != "" {
+		providerID = ses.Model.ProviderID
+		modelID = ses.Model.ID
+	} else if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
+		parts := strings.SplitN(m, "/", 2)
+		providerID, modelID = parts[0], parts[1]
+	}
+	agentName := ses.Agent
+	if agentName == "" {
+		agentName = "build"
+	}
+
+	msgs := []provider.Message{}
+	for _, a := range agent.BuiltinAgents(ses.Location.Directory, s.Opts.Global.Home) {
+		if a.ID == agentName && a.System != "" {
+			msgs = append(msgs, provider.Message{Role: "system", Content: a.System})
+			break
+		}
+	}
+	history, _ := s.Opts.Store.ListMessages(ses.ID, false, 100)
+	for _, h := range history {
+		if h.Type == "user" {
+			msgs = append(msgs, provider.Message{Role: "user", Content: h.Text})
+		} else if h.Type == "assistant" && h.Text != "" {
+			msgs = append(msgs, provider.Message{Role: "assistant", Content: h.Text})
+		}
+	}
+	if len(msgs) == 0 || msgs[len(msgs)-1].Role != "user" {
+		msgs = append(msgs, provider.Message{Role: "user", Content: userText})
+	}
+
+	toolSpecs := tools.Specs()
+	const maxSteps = 12
+	for step := 0; step < maxSteps; step++ {
+		asstID := db.NewID("msg")
+		s.publish(Event{
+			Type:     "session.step.started",
+			Location: loc,
+			Data: map[string]any{
+				"sessionID":          ses.ID,
+				"assistantMessageID": asstID,
+				"agent":              agentName,
+				"model":              map[string]any{"providerID": providerID, "id": modelID},
+			},
+		})
+
+		s.publish(Event{
+			Type:     "session.text.started",
+			Location: loc,
+			Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0},
+		})
+
+		res, err := s.llm.Complete(ctx, providerID, modelID, cfg, msgs, toolSpecs, nil)
+		if err != nil {
+			s.publish(Event{
+				Type:     "session.execution.failed",
+				Location: loc,
+				Data: map[string]any{
+					"sessionID": ses.ID,
+					"error":     map[string]any{"type": "provider", "message": err.Error()},
+				},
+			})
+			_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+				ID:        db.NewID("msg"),
+				SessionID: ses.ID,
+				Type:      "idle",
+				Outcome:   "failed",
+				Error:     map[string]any{"type": "provider", "message": err.Error()},
+			})
+			return
+		}
+
+		if res.Reasoning != "" {
+			s.publish(Event{
+				Type:     "session.reasoning.ended",
+				Location: loc,
+				Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0, "text": res.Reasoning},
+			})
+		}
+		if res.Text != "" {
+			s.publish(Event{
+				Type:     "session.text.ended",
+				Location: loc,
+				Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0, "text": res.Text},
+			})
+		}
+
+		parts := []db.SessionPart{}
+		if res.Reasoning != "" {
+			parts = append(parts, db.SessionPart{Type: "reasoning", Text: res.Reasoning})
+		}
+		if res.Text != "" {
+			parts = append(parts, db.SessionPart{Type: "text", Text: res.Text})
+		}
+		for _, tc := range res.ToolCalls {
+			s.publish(Event{
+				Type:     "session.tool.called",
+				Location: loc,
+				Data: map[string]any{
+					"sessionID":          ses.ID,
+					"assistantMessageID": asstID,
+					"id":                 tc.ID,
+					"name":               tc.Name,
+					"input":              tc.Input,
+					"executed":           false,
+				},
+			})
+			out, meta, toolErr := tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
+			if toolErr != nil {
+				s.publish(Event{
+					Type:     "session.tool.failed",
+					Location: loc,
+					Data: map[string]any{
+						"sessionID":          ses.ID,
+						"assistantMessageID": asstID,
+						"id":                 tc.ID,
+						"executed":           true,
+						"error":              map[string]any{"message": toolErr.Error()},
+						"metadata":           meta,
+					},
+				})
+				out = "Error: " + toolErr.Error()
+			} else {
+				s.publish(Event{
+					Type:     "session.tool.success",
+					Location: loc,
+					Data: map[string]any{
+						"sessionID":          ses.ID,
+						"assistantMessageID": asstID,
+						"id":                 tc.ID,
+						"executed":           true,
+						"content":            out,
+						"metadata":           meta,
+					},
+				})
+			}
+			parts = append(parts, db.SessionPart{
+				Type: "tool",
+				ID:   tc.ID,
+				Name: tc.Name,
+				State: map[string]any{
+					"status": map[bool]string{true: "error", false: "completed"}[toolErr != nil],
+					"input":  tc.Input,
+					"output": out,
+				},
+			})
+			msgs = append(msgs, provider.Message{Role: "assistant", Content: res.Text, ToolCalls: res.ToolCalls})
+			msgs = append(msgs, provider.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: out})
+		}
+
+		toks := &db.TokenUsage{Input: res.InputTokens, Output: res.OutputTokens}
+		_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+			ID:        asstID,
+			SessionID: ses.ID,
+			Type:      "assistant",
+			Text:      res.Text,
+			Content:   parts,
+			Agent:     agentName,
+			Model:     &db.ModelRef{ProviderID: providerID, ID: modelID},
+			Finish:    res.FinishReason,
+			Tokens:    toks,
+		})
+		s.publish(Event{
+			Type:     "session.step.ended",
+			Location: loc,
+			Data: map[string]any{
+				"sessionID":          ses.ID,
+				"assistantMessageID": asstID,
+				"finish":             res.FinishReason,
+				"cost":               0,
+				"tokens":             toks,
+			},
+		})
+		if len(res.ToolCalls) == 0 {
+			break
+		}
+	}
+
+	_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+		ID:        db.NewID("msg"),
+		SessionID: ses.ID,
+		Type:      "idle",
+		Outcome:   "succeeded",
+	})
+	s.publish(Event{Type: "session.execution.succeeded", Location: loc, Data: map[string]any{"sessionID": ses.ID}})
+}
+
+// ReadBodyString reads up to 4MB of an HTTP body cleanly.
+func ReadBodyString(r io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(r, 4*1024*1024))
+	return string(b)
+}
