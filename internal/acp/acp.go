@@ -58,8 +58,8 @@ func Serve(ctx context.Context, ep server.Endpoint) error {
 			reply(req.ID, map[string]any{
 				"protocolVersion": 1,
 				"agentInfo": map[string]any{
-					"name":    "opencode",
-					"title":   version.Brand + " (OpenCode)",
+					"name":    "dz-harness",
+					"title":   version.Brand,
 					"version": version.Version,
 				},
 				"agentCapabilities": map[string]any{

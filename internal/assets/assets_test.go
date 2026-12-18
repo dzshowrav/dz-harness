@@ -2,6 +2,7 @@ package assets
 
 import (
 	"io/fs"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +41,10 @@ func TestEmbeddedAssetsAndThemes(t *testing.T) {
 	}
 	if len(queryEntries) != 7 {
 		t.Fatalf("expected 7 embedded tree-sitter query files, got %d", len(queryEntries))
+	}
+
+	logo, err := LogoSVG()
+	if err != nil || !strings.Contains(string(logo), "<svg") {
+		t.Fatalf("expected embedded DZ HARNESS logo.svg, err=%v", err)
 	}
 }

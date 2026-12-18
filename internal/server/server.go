@@ -186,9 +186,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/auth/connect/") {
+		if r.URL.Path != "/" && r.URL.Path != "/logo.svg" && r.URL.Path != "/favicon.svg" && !strings.HasPrefix(r.URL.Path, "/auth/connect/") {
 			if !s.Auth.Authorized(r) {
-				w.Header().Set("WWW-Authenticate", `Basic realm="opencode"`)
+				w.Header().Set("WWW-Authenticate", `Basic realm="DZ HARNESS"`)
 				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 				return
 			}

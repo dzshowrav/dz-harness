@@ -232,7 +232,7 @@ func GetServiceConfigValue(g paths.Global, key, name string) (string, error) {
 		return "", err
 	}
 	if key != "env" && name != "" {
-		return "", fmt.Errorf("Usage: opencode service get %s", key)
+		return "", fmt.Errorf("Usage: dz-harness service get %s", key)
 	}
 	info, err := ReadServiceConfig(g)
 	if err != nil {
@@ -286,7 +286,7 @@ func SetServiceConfigValue(g paths.Global, key, value, nestedValue string, hasNe
 		return err
 	}
 	if key != "env" && hasNested {
-		return fmt.Errorf("Usage: opencode service set %s <value>", key)
+		return fmt.Errorf("Usage: dz-harness service set %s <value>", key)
 	}
 	info, err := ReadServiceConfig(g)
 	if err != nil {
@@ -335,7 +335,7 @@ func SetServiceConfigValue(g paths.Global, key, value, nestedValue string, hasNe
 		return err
 	case "env":
 		if !hasNested {
-			return errors.New("Usage: opencode service set env <key> <value>")
+			return errors.New("Usage: dz-harness service set env <key> <value>")
 		}
 		if info.Env == nil {
 			info.Env = map[string]string{}
@@ -365,7 +365,7 @@ func UnsetServiceConfigValue(g paths.Global, key, name string) error {
 		return err
 	}
 	if key != "env" && name != "" {
-		return fmt.Errorf("Usage: opencode service unset %s", key)
+		return fmt.Errorf("Usage: dz-harness service unset %s", key)
 	}
 	info, err := ReadServiceConfig(g)
 	if err != nil {
@@ -390,7 +390,7 @@ func UnsetServiceConfigValue(g paths.Global, key, name string) error {
 		info.Cors = nil
 	case "env":
 		if name == "" {
-			return errors.New("Usage: opencode service unset env <key>")
+			return errors.New("Usage: dz-harness service unset env <key>")
 		}
 		if info.Env != nil {
 			delete(info.Env, name)

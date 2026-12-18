@@ -356,7 +356,7 @@ func (m *tuiModel) buildStatusModal() infoDialogState {
 		}
 	}
 	body := strings.Join([]string{
-		fmt.Sprintf("Brand:     %s (opencode v%s)", version.Brand, version.Version),
+		fmt.Sprintf("Brand:     %s v%s", version.Brand, version.Version),
 		fmt.Sprintf("Server:    %s", m.opts.Endpoint.URL),
 		fmt.Sprintf("Directory: %s", m.dir),
 		fmt.Sprintf("Session:   %s", m.sessionID),
@@ -373,7 +373,7 @@ func (m *tuiModel) buildStatusModal() infoDialogState {
 func (m *tuiModel) buildDebugModal() infoDialogState {
 	g, _ := paths.Resolve()
 	body := strings.Join([]string{
-		fmt.Sprintf("Version:   %s / opencode v%s", version.Brand, version.Version),
+		fmt.Sprintf("Version:   %s v%s", version.Brand, version.Version),
 		fmt.Sprintf("Config:    %s", g.Config),
 		fmt.Sprintf("Data/DB:   %s", g.DB),
 		fmt.Sprintf("Cache:     %s", g.Cache),

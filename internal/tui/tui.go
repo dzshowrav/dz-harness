@@ -166,7 +166,7 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Demo {
 		pal := defaultPalette()
 		badge := lipgloss.NewStyle().Bold(true).Foreground(pal.Bg).Background(pal.Primary).Padding(0, 1).Render(version.Brand)
-		title := lipgloss.NewStyle().Foreground(pal.Text).Bold(true).Render("opencode v" + version.Version + " (mini demo)")
+		title := lipgloss.NewStyle().Foreground(pal.Text).Bold(true).Render("v" + version.Version + " (mini demo)")
 		fmt.Println(badge + " " + title)
 		fmt.Println(lipgloss.NewStyle().Foreground(pal.TextMuted).Render("Demo session active. Interactive TUI ready."))
 		return nil
@@ -1310,7 +1310,7 @@ func (m *tuiModel) overlayItems() []overlayItem {
 				items = append(items, overlayItem{Label: "Submit API key and connect", Hint: envHint, Value: "__submit__"})
 				items = append(items, overlayItem{Label: "<- Back to providers", Value: "__back__"})
 			} else {
-				items = append(items, overlayItem{Label: "+ Add API key", Hint: "stored in opencode.db", Value: "__add__"})
+				items = append(items, overlayItem{Label: "+ Add API key", Hint: "stored locally", Value: "__add__"})
 				if ig != nil {
 					for _, conn := range ig.Connections {
 						if conn.Type == "env" {
@@ -1711,14 +1711,14 @@ func (m *tuiModel) renderHomeScreen(width int) string {
 
 	brandPill := lipgloss.NewStyle().
 		Bold(true).
-		Foreground(m.pal.Bg).
-		Background(m.pal.Primary).
+		Foreground(brandWhite).
+		Background(brandOrange).
 		Padding(0, 1).
 		Render(version.Brand)
 
 	verBadge := lipgloss.NewStyle().
 		Foreground(m.pal.TextMuted).
-		Render("opencode v" + version.Version)
+		Render("v" + version.Version)
 
 	metaLine := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
 		fmt.Sprintf("%s  •  model %s  •  agent %s", filepath.Base(m.dir), m.modelRef, m.agentName),
@@ -1739,11 +1739,9 @@ func (m *tuiModel) renderHomeScreen(width int) string {
 		)
 
 	inner := lipgloss.JoinVertical(lipgloss.Center,
-		"",
-		brandPill+"  "+verBadge,
-		"",
 		logo,
 		"",
+		brandPill+"  "+verBadge,
 		metaLine,
 		"",
 		tipsCard,
@@ -1987,7 +1985,7 @@ func (m *tuiModel) applyTheme(name string) {
 	m.spin.Style = lipgloss.NewStyle().Foreground(m.pal.Primary)
 }
 
-// renderPromptBox renders OpenCode's left-accented, seamless BgElement multi-line prompt frame.
+// renderPromptBox renders the left-accented, seamless BgElement multi-line prompt frame.
 func (m *tuiModel) renderPromptBox(mainW int) string {
 	if mainW < 24 {
 		mainW = 24
@@ -2062,7 +2060,7 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 	metaRow := bar + padBg.Render("  ") + metaLeft + padBg.Render(strings.Repeat(" ", gap)) + metaRight + padBg.Render(" ")
 	rows = append(rows, metaRow)
 
-	// Subtle OpenCode lower half-block lip matching Border(["left"]) + bottom shadow edge.
+	// Subtle lower half-block lip matching Border(["left"]) + bottom shadow edge.
 	lip := lipgloss.NewStyle().Foreground(accent).Render("╹") +
 		lipgloss.NewStyle().Foreground(m.pal.BgElement).Render(strings.Repeat("▀", innerW))
 	rows = append(rows, lip)

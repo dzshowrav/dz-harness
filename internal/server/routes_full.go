@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dzshowrav/dz-harness/internal/assets"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/mcp"
@@ -33,6 +34,19 @@ type shellProc struct {
 var shellRegistry = map[string]*shellProc{}
 
 func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
+	serveLogo := func(w http.ResponseWriter, r *http.Request) {
+		svg, err := assets.LogoSVG()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(svg)
+	}
+	mux.HandleFunc("/logo.svg", serveLogo)
+	mux.HandleFunc("/favicon.svg", serveLogo)
+
 	// Rich offline Web UI at /
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -562,13 +576,16 @@ func webUIHTML(ver, srvURL string) string {
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>DZ HARNESS — OpenCode v` + ver + `</title>
+<title>DZ HARNESS v` + ver + `</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg"/>
 <style>
-  :root { --bg:#0a0a0a; --panel:#141414; --elem:#1e1e1e; --border:#2e2e2e; --text:#eeeeee; --muted:#808080; --accent:#fab283; --blue:#5c9cf5; }
+  :root { --bg:#0a0a0a; --panel:#141414; --elem:#1e1e1e; --border:#2e2e2e; --text:#eeeeee; --muted:#808080; --accent:#fa6700; --blue:#5c9cf5; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); color:var(--text); display:flex; flex-direction:column; min-height:100vh; }
   header { padding:14px 20px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
-  .badge { background:var(--accent); color:#0a0a0a; font-weight:700; padding:3px 8px; border-radius:4px; margin-right:10px; }
+  .brand { display:flex; align-items:center; gap:10px; }
+  .brand img { width:28px; height:28px; border-radius:6px; display:block; }
+  .badge { background:var(--accent); color:#ffffff; font-weight:700; padding:3px 8px; border-radius:4px; }
   main { flex:1; max-width:960px; width:100%; margin:0 auto; padding:24px 16px; display:flex; flex-direction:column; gap:16px; }
   .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:16px; }
   .row { display:flex; gap:12px; flex-wrap:wrap; }
@@ -580,7 +597,7 @@ func webUIHTML(ver, srvURL string) string {
 </head>
 <body>
   <header>
-    <div><span class="badge">DZ HARNESS</span><strong>OpenCode v` + ver + `</strong></div>
+    <div class="brand"><img src="/logo.svg" alt="DZ HARNESS"/><span class="badge">DZ HARNESS</span><strong>v` + ver + `</strong></div>
     <div><a href="/openapi.json">OpenAPI 3.1 (175 paths)</a></div>
   </header>
   <main>

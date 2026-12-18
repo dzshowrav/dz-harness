@@ -187,7 +187,7 @@ func OpenAPISpec(baseURL string) []byte {
 	doc := map[string]any{
 		"openapi": "3.1.0",
 		"info": map[string]any{
-			"title":   "OpenCode API (DZ HARNESS)",
+			"title":   "DZ HARNESS API",
 			"version": "2.6.4",
 		},
 		"servers": []map[string]any{{"url": baseURL}},

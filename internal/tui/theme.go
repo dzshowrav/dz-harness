@@ -87,67 +87,86 @@ func paletteForTheme(name string) Palette {
 	return pal
 }
 
-var logoLeft = []string{
-	"                   ",
-	"█▀▀█ █▀▀█ █▀▀█ █▀▀▄",
-	"█__█ █__█ █^^^ █__█",
-	"▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀~~▀",
+const (
+	brandOrange = lipgloss.Color("#fa6700")
+	brandWhite  = lipgloss.Color("#ffffff")
+)
+
+// Exact 18x18 bitmap sampled from internal/assets/logo.svg (renders as 18x9 half-blocks).
+var dzLogoFull = []string{
+	"..OOOOOOOOOOOOOO..",
+	".OOOOOOOOOOOOOOOO.",
+	"OOOOOOOOOOOOOOOOOO",
+	"OOOOOWWWWWWOOOOOOO",
+	"OOOOWWOOOOWWOOOOOO",
+	"OOOOWWOOOOOWWOOOOO",
+	"OOOOWWOOOOWWOOOOOO",
+	"OOOOWWOOOWWOOWOOOO",
+	"OOOOOOOWWOOOWWOOOO",
+	"OOOOOOWWOOWWWWOOOO",
+	"OOOOOWWOOWWOWWOOOO",
+	"OOOOWWOOWWOOWWOOOO",
+	"OOOOWWOWWOOWWOOOOO",
+	"OOOOWWWWOWWWOOOOOO",
+	"OOOOOWWWWWOOOOOOOO",
+	"OOOOOOOOOOOOOOOOOO",
+	".OOOOOOOOOOOOOOOO.",
+	"..OOOOOOOOOOOOOO..",
 }
 
-var logoRight = []string{
-	"             ▄     ",
-	"█▀▀▀ █▀▀█ █▀▀█ █▀▀█",
-	"█___ █__█ █__█ █^^^",
-	"▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀",
+// Compact 10x10 DZ emblem for narrow screens (renders as 10x5 half-blocks).
+var dzLogoMini = []string{
+	".OOOOOOOO.",
+	"OOOOOOOOOO",
+	"OOWWOWWOOO",
+	"OOWOOOWOOO",
+	"OOOOWOOWOO",
+	"OOOWOWWWOO",
+	"OOWOWOWOOO",
+	"OOWWWWOOOO",
+	"OOOOOOOOOO",
+	".OOOOOOOO.",
 }
 
-var miniLogoLeft = []string{
-	"    ",
-	"█▀▀▀",
-	"█_^█",
-	"▀▀▀▀",
-}
-
-var miniLogoRight = []string{
-	"    ",
-	"█▀▀█",
-	"█__█",
-	"▀▀▀▀",
-}
-
-// renderLogo renders OpenCode's two-tone 3D shadowed pixel logo (`_`, `^`, `~` shadow markers).
+// renderLogo renders the official DZ HARNESS monogram icon (orange rounded square + white DZ)
+// using Unicode upper half-blocks for crisp 2x vertical pixel density in terminals.
 func renderLogo(pal Palette, mini bool) string {
-	leftLines, rightLines := logoLeft, logoRight
+	grid := dzLogoFull
 	if mini {
-		leftLines, rightLines = miniLogoLeft, miniLogoRight
+		grid = dzLogoMini
 	}
-	renderHalf := func(row string, fg, shadow lipgloss.Color) string {
-		fgOnly := lipgloss.NewStyle().Foreground(fg)
-		bgShadow := lipgloss.NewStyle().Background(shadow)
-		halfTop := lipgloss.NewStyle().Foreground(fg).Background(shadow)
-		shadowOnly := lipgloss.NewStyle().Foreground(shadow)
-		var out strings.Builder
-		for _, r := range row {
-			switch r {
-			case '_':
-				out.WriteString(bgShadow.Render(" "))
-			case '^':
-				out.WriteString(halfTop.Render("▀"))
-			case '~':
-				out.WriteString(shadowOnly.Render("▀"))
-			case ' ':
-				out.WriteByte(' ')
+	rows := make([]string, 0, len(grid)/2)
+	for y := 0; y+1 < len(grid); y += 2 {
+		top, bot := grid[y], grid[y+1]
+		var line strings.Builder
+		for x := 0; x < len(top) && x < len(bot); x++ {
+			tc, bc := top[x], bot[x]
+			colorFor := func(c byte) (lipgloss.Color, bool) {
+				switch c {
+				case 'O':
+					return brandOrange, true
+				case 'W':
+					return brandWhite, true
+				default:
+					return "", false
+				}
+			}
+			tfg, tSet := colorFor(tc)
+			bfg, bSet := colorFor(bc)
+			switch {
+			case !tSet && !bSet:
+				line.WriteByte(' ')
+			case tSet && !bSet:
+				line.WriteString(lipgloss.NewStyle().Foreground(tfg).Render("▀"))
+			case !tSet && bSet:
+				line.WriteString(lipgloss.NewStyle().Foreground(bfg).Render("▄"))
+			case tfg == bfg:
+				line.WriteString(lipgloss.NewStyle().Foreground(tfg).Render("█"))
 			default:
-				out.WriteString(fgOnly.Render(string(r)))
+				line.WriteString(lipgloss.NewStyle().Foreground(tfg).Background(bfg).Render("▀"))
 			}
 		}
-		return out.String()
-	}
-	rows := make([]string, len(leftLines))
-	for i := range leftLines {
-		l := renderHalf(leftLines[i], pal.TextMuted, pal.BgElement)
-		r := renderHalf(rightLines[i], pal.Text, pal.Border)
-		rows[i] = l + " " + r
+		rows = append(rows, line.String())
 	}
 	return strings.Join(rows, "\n")
 }

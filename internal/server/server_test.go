@@ -98,8 +98,12 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	// 2. Offline Web UI must contain no external CDN links
 	resp, raw = doReq(http.MethodGet, "/", nil)
 	html := string(raw)
-	if resp.StatusCode != 200 || !strings.Contains(html, "DZ HARNESS") {
+	if resp.StatusCode != 200 || !strings.Contains(html, "DZ HARNESS") || !strings.Contains(html, "/logo.svg") || strings.Contains(html, "OpenCode") {
 		t.Fatalf("unexpected Web UI response: %d", resp.StatusCode)
+	}
+	resp, raw = doReq(http.MethodGet, "/logo.svg", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "<svg") {
+		t.Fatalf("expected /logo.svg to serve brand SVG, got %d", resp.StatusCode)
 	}
 	for _, cdn := range []string{"cdnjs", "jsdelivr", "unpkg", "fonts.googleapis.com", "cdn.tailwindcss.com"} {
 		if strings.Contains(html, cdn) {

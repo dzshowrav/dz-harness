@@ -288,14 +288,14 @@ func handleACP(ctx *ParsedContext) int {
 	return withStore(func(g paths.Global, store *db.Store) int {
 		ep, err := server.ResolveConnection(g, store, "", true, false)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "opencode acp: %v\n", err)
+			fmt.Fprintf(os.Stderr, "dz-harness acp: %v\n", err)
 			return 1
 		}
 		defer closeOwned(ep)
 		runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if err := acp.Serve(runCtx, *ep); err != nil {
-			fmt.Fprintf(os.Stderr, "opencode acp: %v\n", err)
+			fmt.Fprintf(os.Stderr, "dz-harness acp: %v\n", err)
 			return 1
 		}
 		return 0
@@ -1841,7 +1841,7 @@ func handlePair(ctx *ParsedContext) int {
 			return 1
 		}
 		if svcCfg.Disabled != nil && *svcCfg.Disabled {
-			fmt.Fprintln(os.Stderr, "Pairing requires the background service; run `opencode service unset disabled` first")
+			fmt.Fprintln(os.Stderr, "Pairing requires the background service; run `dz-harness service unset disabled` first")
 			return 1
 		}
 		if ctx.FlagBool("remote") && ctx.FlagString("url") != "" {
@@ -1931,9 +1931,9 @@ func handleUninstall(ctx *ParsedContext) int {
 	dryRun := ctx.FlagBool("dry-run")
 	method, exe := detectInstallMethod()
 	var b bytes.Buffer
-	b.WriteString("┌  Uninstall OpenCode\n│\n")
+	b.WriteString("┌  Uninstall DZ HARNESS\n│\n")
 	fmt.Fprintf(&b, "●  Installation method: %s\n│\n", method)
-	b.WriteString("│  The following global files will be removed (shared by OpenCode versions and channels):\n│\n")
+	b.WriteString("│  The following global files will be removed (shared by DZ HARNESS versions and channels):\n│\n")
 	fmt.Fprintf(&b, "●    Cache: %s\n", g.Cache)
 	if exe != "" && method == "termux" {
 		fmt.Fprintf(&b, "●    Binary: %s\n", exe)

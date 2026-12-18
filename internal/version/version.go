@@ -15,7 +15,7 @@ func CLIName() string {
 	if name := os.Getenv("OPENCODE_CLI_NAME"); name != "" {
 		return name
 	}
-	return "opencode"
+	return "dz-harness"
 }
 
 // EffectiveChannel returns the TUI/runtime channel respecting OPENCODE_TUI_CHANNEL.

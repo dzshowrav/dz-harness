@@ -6,10 +6,15 @@ import (
 	"sort"
 )
 
-//go:embed audio/*.mp3 queries/*.scm themes.json
+//go:embed audio/*.mp3 queries/*.scm themes.json logo.svg
 var Embedded embed.FS
 
-// ThemeDef represents an extracted OpenCode theme color palette.
+// LogoSVG returns the embedded DZ HARNESS brand SVG logo.
+func LogoSVG() ([]byte, error) {
+	return Embedded.ReadFile("logo.svg")
+}
+
+// ThemeDef represents an extracted DZ HARNESS theme color palette.
 type ThemeDef struct {
 	Bg           string `json:"bg"`
 	BgPanel      string `json:"bgPanel"`
@@ -26,7 +31,7 @@ type ThemeDef struct {
 	Error        string `json:"error"`
 }
 
-// LoadThemes returns all 34 built-in OpenCode themes.
+// LoadThemes returns all 34 built-in DZ HARNESS themes.
 func LoadThemes() map[string]ThemeDef {
 	raw, err := Embedded.ReadFile("themes.json")
 	if err != nil {

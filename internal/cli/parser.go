@@ -303,7 +303,7 @@ func Execute(root *CommandSpec, argv []string) int {
 		return 0
 	}
 	if showVersion {
-		fmt.Printf("%s v%s\n", version.CLIName(), version.Version)
+		fmt.Printf("%s v%s\n", version.Brand, version.Version)
 		return 0
 	}
 	if hasComp {

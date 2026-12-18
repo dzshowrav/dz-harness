@@ -34,8 +34,8 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 	// Test wide desktop layout
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	home := m.View()
-	if !strings.Contains(home, "DZ HARNESS") || !strings.Contains(home, "Quick Shortcuts") || !strings.Contains(home, "SESSION") {
-		t.Fatalf("expected home screen with logo, shortcuts, and sidebar; got:\n%s", home)
+	if !strings.Contains(home, "DZ HARNESS") || !strings.Contains(home, "Quick Shortcuts") || !strings.Contains(home, "SESSION") || strings.Contains(home, "opencode v") {
+		t.Fatalf("expected home screen with DZ HARNESS logo, shortcuts, and sidebar (no opencode brand); got:\n%s", home)
 	}
 
 	// Test narrow Termux phone layout
@@ -258,13 +258,13 @@ func TestPromptEditorAndBoxLayout(t *testing.T) {
 		t.Fatalf("expected multi-rune 'tab' to insert literally without switching agent; val=%q agent=%q", m.input.Value(), m.agentName)
 	}
 
-	// 2. Prompt box wraps across lines, uses OpenCode '┃' + '╹▀▀' frame, and exact screen height
+	// 2. Prompt box wraps across lines, uses '┃' + '╹▀▀' frame, and exact screen height
 	view := m.View()
 	if strings.Contains(view, "┏") || strings.Contains(view, "┗") {
 		t.Fatalf("expected open-ended thick top/bottom border removed from promptBox")
 	}
 	if !strings.Contains(view, "┃") || !strings.Contains(view, "╹▀") || !strings.Contains(view, "BUILD") || !strings.Contains(view, "big-pickle") {
-		t.Fatalf("expected OpenCode-style left-accented promptBox; got:\n%s", view)
+		t.Fatalf("expected left-accented promptBox; got:\n%s", view)
 	}
 	if gotH := strings.Count(view, "\n") + 1; gotH != 24 {
 		t.Fatalf("expected exact 24-row frame height with no dead bottom row, got %d", gotH)

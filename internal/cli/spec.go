@@ -150,9 +150,9 @@ func BuildRootSpec() *CommandSpec {
 
 	root := &CommandSpec{
 		Name:        version.CLIName(),
-		Description: "OpenCode command line interface",
+		Description: "DZ HARNESS command line interface",
 		Args: []ArgSpec{
-			{Name: "directory", Kind: ArgString, Description: "Directory to start OpenCode in (optional)", Optional: true},
+			{Name: "directory", Kind: ArgString, Description: "Directory to start DZ HARNESS in (optional)", Optional: true},
 		},
 		Flags: append([]FlagSpec{
 			{Name: "standalone", Kind: FlagBool, Description: "Run with a private server instead of the background service"},
@@ -177,7 +177,7 @@ func BuildRootSpec() *CommandSpec {
 			{
 				Name:        "upgrade",
 				Aliases:     []string{"update"},
-				Description: "Upgrade OpenCode to the latest or a specific version",
+				Description: "Upgrade DZ HARNESS to the latest or a specific version",
 				Args: []ArgSpec{
 					{Name: "target", Kind: ArgString, Description: "Version to upgrade to (with or without a leading v) (optional)", Optional: true},
 				},
@@ -188,7 +188,7 @@ func BuildRootSpec() *CommandSpec {
 			},
 			{
 				Name:        "uninstall",
-				Description: "Uninstall OpenCode, keeping session data, configuration, and state",
+				Description: "Uninstall DZ HARNESS, keeping session data, configuration, and state",
 				Flags: []FlagSpec{
 					{Name: "dry-run", Kind: FlagBool, Description: "Show what would be removed without removing"},
 					{Name: "force", Alias: "f", Kind: FlagBool, Description: "Skip confirmation prompts"},
@@ -431,7 +431,7 @@ func BuildRootSpec() *CommandSpec {
 			},
 			{
 				Name:          "run",
-				Description:   "Run OpenCode with a message",
+				Description:   "Run DZ HARNESS with a message",
 				HasStandalone: true,
 				HasServer:     true,
 				Args: []ArgSpec{
