@@ -34,8 +34,8 @@ func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
 	// Test wide desktop layout
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	home := m.View()
-	if !strings.Contains(home, "DZ HARNESS") || !strings.Contains(home, "Quick Shortcuts") || !strings.Contains(home, "SESSION") || strings.Contains(home, "opencode v") {
-		t.Fatalf("expected home screen with DZ HARNESS logo, shortcuts, and sidebar (no opencode brand); got:\n%s", home)
+	if !strings.Contains(home, "DZ HARNESS") || strings.Contains(home, "Quick Shortcuts") || !strings.Contains(home, "SESSION") || strings.Contains(home, "opencode v") {
+		t.Fatalf("expected clean home screen with DZ HARNESS logo and sidebar (no Quick Shortcuts card or opencode brand); got:\n%s", home)
 	}
 
 	// Test narrow Termux phone layout
@@ -208,11 +208,10 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 	}
 	wantTotal := len(builtinSlashCommands) + 1 // 36 built-in + 1 custom
 
-	// Home screen shows exact dynamic count (not stale 29)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 44})
 	home := m.View()
-	if !strings.Contains(home, "(37 commands)") {
-		t.Fatalf("expected dynamic slash command count (37 commands) on home screen; got:\n%s", home)
+	if !strings.Contains(home, "DZ HARNESS") || strings.Contains(home, "Quick Shortcuts") {
+		t.Fatalf("expected clean home screen without Quick Shortcuts card; got:\n%s", home)
 	}
 
 	// Tall terminal keeps the floating popup compact (8 rows) while keeping all 37 commands scrollable

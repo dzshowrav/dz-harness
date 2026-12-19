@@ -2716,32 +2716,21 @@ func (m *tuiModel) renderHomeScreen(width int) string {
 		Foreground(m.pal.TextMuted).
 		Render("v" + version.Version)
 
-	metaLine := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
-		fmt.Sprintf("%s  •  model %s  •  agent %s", filepath.Base(m.dir), m.modelRef, m.agentName),
-	)
-
-	tipsCard := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(m.pal.Border).
-		Background(m.pal.BgPanel).
-		Padding(1, 2).
-		Width(minInt(width-4, 62)).
-		Render(
-			lipgloss.NewStyle().Foreground(m.pal.Primary).Bold(true).Render("Quick Shortcuts") + "\n" +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("/") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(fmt.Sprintf("         Slash command menu (%d commands)  •  ", len(allSlashCommands(m.commands)))) + lipgloss.NewStyle().Foreground(m.pal.Text).Render("@") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" files/agents\n") +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("!") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("         Inline shell mode                 •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Tab") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" switch agent\n") +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+M") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Pick model ("+fmt.Sprintf("%d", len(m.models))+" available)   •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+T") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" 34 themes\n") +
-				lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+S") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("    Sessions ("+fmt.Sprintf("%d", len(m.sessions))+" recent)         •  ") + lipgloss.NewStyle().Foreground(m.pal.Text).Render("Ctrl+P") + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" palette / ? help"),
-		)
+	metaRaw := fmt.Sprintf("%s  •  model %s  •  agent %s", filepath.Base(m.dir), m.modelRef, m.agentName)
+	if runewidth.StringWidth(metaRaw) > width-2 && width > 12 {
+		metaRaw = runewidth.Truncate(metaRaw, width-2, "…")
+	}
+	metaLine := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(metaRaw)
 
 	inner := lipgloss.JoinVertical(lipgloss.Center,
 		logo,
 		"",
 		brandPill+"  "+verBadge,
 		metaLine,
-		"",
-		tipsCard,
 	)
+	if m.viewport.Height > lipgloss.Height(inner) {
+		return lipgloss.Place(width, m.viewport.Height, lipgloss.Center, lipgloss.Center, inner)
+	}
 	return lipgloss.PlaceHorizontal(width, lipgloss.Center, inner)
 }
 
