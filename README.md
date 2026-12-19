@@ -116,7 +116,7 @@
 | **Binary Footprint** | ~15 MB stripped static binary (`-trimpath -ldflags="-s -w"`) |
 | **Target Environment** | Android Termux (`android/arm64`) + cross-platform Go targets |
 | **Built-in AI Providers** | **338** (10 Popular + 328 Services & Search/Scrape APIs) |
-| **Built-in Slash Commands** | **30** + dynamic custom workspace `.md` commands |
+| **Built-in Slash Commands** | **42** + dynamic custom workspace `.md` commands |
 | **Built-in Coding Tools** | **13** autonomous tools (including structured `patch` & `subagent`) |
 | **Built-in UI Themes** | **34** truecolor themes with instant live preview |
 | **Local HTTP API Surface** | **175** OpenAPI 3.1 paths + SSE streaming + offline Web UI |
@@ -232,24 +232,36 @@ Also supports `sh`, `powershell`, and `pwsh`.
 
 DZ HARNESS launches directly into a **headerless, full-viewport terminal workspace** tuned for mobile screens:
 
-- **Live `/` Slash Menu**: Compact **8-row floating popup** anchored cleanly above the input bar with fuzzy/prefix filtering, `▲`/`▼` scroll indicators, `PgUp`/`PgDn`/`↑`/`↓` scrolling through all **30 built-in + custom workspace commands**, `Tab` completion, and instant `Enter` execution.
+- **Live `/` Slash Menu**: Compact **8-row floating popup** anchored cleanly above the input bar with fuzzy/prefix filtering, `▲`/`▼` scroll indicators, `PgUp`/`PgDn`/`↑`/`↓` scrolling through all **42 built-in + custom workspace commands**, `Tab` completion, and instant `Enter` execution.
 - **`@` Mention Picker**: Fuzzy-search project files, agents (`@build`, `@plan`, `@explore`), and loaded `SKILL.md` skills directly inside any prompt.
 - **`!` Inline Shell Mode**: Press `!` on an empty prompt to switch to amber `SHELL` mode and execute commands directly against your active directory (`Esc` returns to prompt mode).
 - **Multi-Line Word-Wrapping Input**: `Alt+Enter` inserts newlines; `promptEditor` dynamically grows up to 6 lines on tall displays while keeping exact screen height with zero dead rows.
-- **Persistent Preferences**: Selected `theme`, `model`, `thinking`, and `sidebar` settings save automatically to your user CLI config.
+- **Persistent Preferences**: Selected `theme`, `model`, `thinking`, `mouse`, and `sidebar` settings save automatically to your user CLI config.
+
+> [!TIP]
+> **Termux Scrolling & Text Selection (`/mouse` or `Ctrl+L`)**: If touch/wheel scrolling in the conversation view or native long-press text selection isn't responding on your Termux setup, run **`/mouse`** (or press **`Ctrl+L`**) inside the TUI to toggle **Mouse Capture (`ON` / `OFF`)** live and persist it automatically:
+> - **Mouse Capture `ON`** — intercepts mouse/trackpad scroll wheel events directly inside the conversation viewport.
+> - **Mouse Capture `OFF` (native drag copy)** — hands touch/drag back to Termux for native long-press text selection/copy and Termux gesture scrolling (`PgUp` / `PgDn` / `Ctrl+U` / `Alt+G` also scroll anytime).
 
 ### Keyboard Shortcuts
 
 | Key | Action |
 |---|---|
-| `/` | Open floating Slash Command menu (all 30+ commands) |
+| `/` | Open floating Slash Command menu (all 42+ commands) |
 | `@` | Open `@file` / `@agent` / `@skill` mention picker |
 | `!` *(empty prompt)* | Toggle inline `SHELL` execution mode |
 | `Tab` | Cycle active agent (`build` / `plan` / `explore`) |
 | `Ctrl+M` | Open model picker |
+| `Alt+T` | Cycle reasoning / thinking effort (`off`/`low`/`medium`/`high`/`xhigh`/`max`) |
 | `Ctrl+S` | Open session switcher |
 | `Ctrl+T` | Open 34-theme live preview switcher |
 | `Ctrl+P` | Open full Command Palette |
+| `Ctrl+O` | Expand or collapse tool output details |
+| `Alt+S` | Show or hide the pinned live step checklist tray |
+| `Ctrl+R` | Fold or expand inline Thinking cards |
+| `Ctrl+L` | Toggle Mouse Capture (`ON` wheel scroll / `OFF` Termux native drag & copy) |
+| `Alt+X` | Open interactive `/dev/ptmx` terminal modal |
+| `Alt+G` | Jump back to latest message at bottom of transcript |
 | `Ctrl+B` | Toggle right info sidebar *(wide screens)* |
 | `Ctrl+N` | Start a new session |
 | `Alt+Enter` | Insert newline in multi-line prompt |
@@ -259,7 +271,7 @@ DZ HARNESS launches directly into a **headerless, full-viewport terminal workspa
 | `Ctrl+C` | Interrupt active generation (or quit when idle) |
 
 <details>
-<summary><b>📋 View All 30 Built-In Slash Commands</b></summary>
+<summary><b>📋 View All 42 Built-In Slash Commands</b></summary>
 
 <br/>
 
@@ -271,7 +283,7 @@ DZ HARNESS launches directly into a **headerless, full-viewport terminal workspa
 | `/agents` | — | Agent | `Tab` | Select active agent (`build` / `plan` / `explore`) |
 | `/themes` | `/theme` | System | `Ctrl+T` | Preview and switch among 34 UI themes |
 | `/settings` | — | System | — | Configure appearance, session & behavior |
-| `/connect` | `/login`, `/auth` | Integration | — | Add API key or manage connected providers (338) |
+| `/connect` | `/login`, `/auth`, `/provider` | Integration | — | Add API key, Ollama, or custom provider (338) |
 | `/mcps` | — | Agent | — | Inspect Model Context Protocol servers |
 | `/skills` | — | Prompt | — | Browse and run `SKILL.md` instructions |
 | `/worktrees` | — | Session | — | Create and list git worktrees |
@@ -281,11 +293,23 @@ DZ HARNESS launches directly into a **headerless, full-viewport terminal workspa
 | `/compact` | — | Session | — | Summarize & compact session context |
 | `/undo` | — | Session | — | Revert the last user/assistant turn |
 | `/redo` | — | Session | — | Restore the reverted turn |
+| `/diff` | — | Session | — | Show unified or split git diff viewer |
+| `/tools` | — | Session | `Ctrl+O` | Expand or collapse tool card details |
+| `/steps` | `/todos`, `/checklist` | Session | `Alt+S` | Show/hide pinned live step checklist tray |
+| `/attach <path>` | — | Prompt | — | Attach local file or image to next prompt |
+| `/subagents` | — | Agent | — | Inspect child/subagent sessions live |
+| `/terminal` | `/pty`, `/term`, `/console` | System | `Alt+X` | Open raw `/dev/ptmx` interactive shell modal |
+| `/lsp` | — | Agent | — | Inspect warm LSP servers & diagnostics |
+| `/memory` | `/mem`, `/memories` | Agent | — | Browse, search & manage built-in persistent memories |
+| `/thoughts` | `/seq`, `/sequential` | Agent | — | Inspect built-in `sequentialthinking` chain & branches |
+| `/browser` | `/pw`, `/playwright` | Agent | — | Inspect built-in Chromium CDP browser & open tabs |
+| `/keybinds` | — | System | — | Remap TUI keyboard shortcuts |
+| `/mouse` | — | System | `Ctrl+L` | Toggle mouse capture (scroll wheel vs Termux native drag/copy) |
 | `/timeline` | — | Session | — | Jump to any turn in this session |
 | `/find` | — | Session | — | Search messages in current transcript |
 | `/copy` | — | Session | — | Copy last response (OSC 52 + `termux-clipboard-set`) |
 | `/export` | — | Session | — | Export session transcript to JSON file |
-| `/variants` | `/thinking`, `/effort` | Agent | — | Toggle reasoning & thinking output |
+| `/variants` | `/thinking`, `/effort` | Agent | `Alt+T` | Pick reasoning effort (`off`/`low`/`medium`/`high`/`xhigh`/`max`) |
 | `/sidebar` | — | Session | `Ctrl+B` | Show or hide right info sidebar |
 | `/usage` | — | Agent | — | Inspect token usage and cost breakdown |
 | `/status` | — | System | — | Inspect server, model, auth & MCP status |
@@ -293,7 +317,7 @@ DZ HARNESS launches directly into a **headerless, full-viewport terminal workspa
 | `/reload` | — | System | — | Reload server configuration & agents |
 | `/pair` | `/web` | System | — | Generate one-time browser pairing URL |
 | `/clear` | — | Session | — | Clear screen transcript or start fresh |
-| `/help` | — | System | `?` | Show keybinds and all 30 slash commands |
+| `/help` | — | System | `?` | Show keybinds and all 42 slash commands |
 | `/exit` | `/quit`, `/q` | System | `Ctrl+C` | Quit DZ HARNESS |
 
 </details>
