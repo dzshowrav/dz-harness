@@ -2798,16 +2798,12 @@ func (m *tuiModel) View() string {
 		body = lipgloss.NewStyle().Background(m.pal.Bg).Padding(0, 1).Render(leftCol)
 	}
 
-	footerText := "Tab agent  ! shell  / commands  @ mention  Ctrl+M model  Ctrl+S session  Ctrl+T theme"
 	var footer string
 	if m.toastText != "" {
 		rem := 1.0 - time.Since(m.toastStart).Seconds()/3.0
 		footer = renderToastProgress(m.toastText, rem, totalW+2, m.pal)
 	} else {
-		footerLeft := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
-			truncateStr(footerText, totalW),
-		)
-		footer = lipgloss.NewStyle().Background(m.pal.Bg).Padding(0, 1).Render(footerLeft)
+		footer = m.renderDynamicFooter(totalW)
 	}
 
 	var screen string
@@ -3174,7 +3170,8 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 		rows = append(rows, nextBar("┃")+padBg.Render(strings.Repeat(" ", innerW)))
 	}
 
-	// Strictly non-wrapping metadata row (Agent pill + truncated Model + optional Provider/tags/TPS + dir:branch).
+	// Strictly non-wrapping metadata row (Agent pill + truncated Model + optional Provider/thinking-level/TPS).
+	// Directory & branch live in the dynamic bottom footer so narrow phones get maximum room here.
 	avail := innerW - 3 // 2 left spaces + 1 right space
 	if avail < 10 {
 		avail = 10
@@ -3194,25 +3191,7 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 
 	metaRight := ""
 	rightW := 0
-	if innerW >= 60 {
-		dirInfo := filepath.Base(m.dir)
-		if m.branch != "" {
-			dirInfo += ":" + m.branch
-		}
-		maxDir := maxInt(8, innerW/3)
-		if runewidth.StringWidth(dirInfo) > maxDir {
-			dirInfo = runewidth.Truncate(dirInfo, maxDir, "…")
-		}
-		if avail-(pillW+2+12) >= runewidth.StringWidth(dirInfo)+2 {
-			metaRight = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render(dirInfo)
-			rightW = lipgloss.Width(metaRight)
-		}
-	}
-
-	availLeft := avail - rightW
-	if rightW > 0 {
-		availLeft -= 2 // min gap between left and right metadata
-	}
+	availLeft := avail
 	// Reserve room for pill + 1-space separator (pill already has Padding(0,1)); truncate modelID so row NEVER wraps.
 	modelBudget := availLeft - pillW - 1
 	if modelBudget < 0 {

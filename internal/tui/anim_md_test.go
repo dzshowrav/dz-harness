@@ -296,6 +296,70 @@ func TestPromptBoxFullAreaGeometryAndOverflow(t *testing.T) {
 	}
 }
 
+func TestDynamicFooterDirAndContextTips(t *testing.T) {
+	m := &tuiModel{
+		dir:    "/tmp/some/deep/project",
+		branch: "main",
+		pal:    defaultPalette(),
+		showTPS: true,
+	}
+	// Context-sensitive tips
+	if !strings.Contains(m.dynamicFooterTip(), "/ commands") {
+		t.Fatalf("expected home tip, got %q", m.dynamicFooterTip())
+	}
+	m.acMode = acSlash
+	if !strings.Contains(m.dynamicFooterTip(), "Tab complete") {
+		t.Fatalf("expected slash tip, got %q", m.dynamicFooterTip())
+	}
+	m.acMode = acMention
+	if !strings.Contains(m.dynamicFooterTip(), "Tab/Enter insert") {
+		t.Fatalf("expected mention tip, got %q", m.dynamicFooterTip())
+	}
+	m.acMode = acNone
+	m.shellMode = true
+	if !strings.Contains(m.dynamicFooterTip(), "shell") {
+		t.Fatalf("expected shell tip, got %q", m.dynamicFooterTip())
+	}
+	m.shellMode = false
+	m.busy = true
+	m.liveTPS = 52.3
+	if !strings.Contains(m.dynamicFooterTip(), "52.3 tok/s") {
+		t.Fatalf("expected busy TPS tip, got %q", m.dynamicFooterTip())
+	}
+	m.busy = false
+	m.attachments = []string{"a.go", "b.png"}
+	if !strings.Contains(m.dynamicFooterTip(), "2 files") {
+		t.Fatalf("expected attachment tip, got %q", m.dynamicFooterTip())
+	}
+	m.attachments = nil
+	m.findQuery = "foo"
+	if !strings.Contains(m.dynamicFooterTip(), "/find clear") {
+		t.Fatalf("expected find tip, got %q", m.dynamicFooterTip())
+	}
+	m.findQuery = ""
+	m.openTabs = []db.SessionInfo{{ID: "1"}, {ID: "2"}}
+	if !strings.Contains(m.dynamicFooterTip(), "Alt+1–2") {
+		t.Fatalf("expected tabs tip, got %q", m.dynamicFooterTip())
+	}
+	m.openTabs = nil
+
+	// Width invariants & middle truncation
+	f80 := m.renderDynamicFooter(78)
+	if w := lipglossWidth(f80); w != 80 {
+		t.Fatalf("expected footer width 80 (78+2 padding), got %d line=%q", w, stripANSI(f80))
+	}
+	if !strings.Contains(stripANSI(f80), "/tmp/some/deep/project:main") {
+		t.Fatalf("expected full cwd:branch in 80-col footer; got %q", stripANSI(f80))
+	}
+	f40 := m.renderDynamicFooter(38)
+	if w := lipglossWidth(f40); w != 40 {
+		t.Fatalf("expected narrow footer width 40, got %d line=%q", w, stripANSI(f40))
+	}
+	if !strings.Contains(stripANSI(f40), "project:main") {
+		t.Fatalf("expected middle-truncated footer to preserve project:main; got %q", stripANSI(f40))
+	}
+}
+
 func lipglossWidth(s string) int {
 	return len([]rune(stripANSI(s)))
 }
