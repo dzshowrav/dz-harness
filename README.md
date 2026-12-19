@@ -116,7 +116,7 @@
 | **Binary Footprint** | ~15 MB stripped static binary (`-trimpath -ldflags="-s -w"`) |
 | **Target Environment** | Android Termux (`android/arm64`) + cross-platform Go targets |
 | **Built-in AI Providers** | **338** (10 Popular + 328 Services & Search/Scrape APIs) |
-| **Built-in Slash Commands** | **42** + dynamic custom workspace `.md` commands |
+| **Built-in Slash Commands** | **47** + dynamic custom workspace `.md` commands |
 | **Built-in Coding Tools** | **13** autonomous tools (including structured `patch` & `subagent`) |
 | **Built-in UI Themes** | **34** truecolor themes with instant live preview |
 | **Local HTTP API Surface** | **175** OpenAPI 3.1 paths + SSE streaming + offline Web UI |
@@ -232,7 +232,7 @@ Also supports `sh`, `powershell`, and `pwsh`.
 
 DZ HARNESS launches directly into a **headerless, full-viewport terminal workspace** tuned for mobile screens:
 
-- **Live `/` Slash Menu**: Compact **8-row floating popup** anchored cleanly above the input bar with fuzzy/prefix filtering, `▲`/`▼` scroll indicators, `PgUp`/`PgDn`/`↑`/`↓` scrolling through all **42 built-in + custom workspace commands**, `Tab` completion, and instant `Enter` execution.
+- **Live `/` Slash Menu**: Compact **8-row floating popup** anchored cleanly above the input bar with fuzzy/prefix filtering, `▲`/`▼` scroll indicators, `PgUp`/`PgDn`/`↑`/`↓` scrolling through all **47 built-in + custom workspace commands**, `Tab` completion, and instant `Enter` execution.
 - **`@` Mention Picker**: Fuzzy-search project files, agents (`@build`, `@plan`, `@explore`), and loaded `SKILL.md` skills directly inside any prompt.
 - **`!` Inline Shell Mode**: Press `!` on an empty prompt to switch to amber `SHELL` mode and execute commands directly against your active directory (`Esc` returns to prompt mode).
 - **Multi-Line Word-Wrapping Input**: `Alt+Enter` inserts newlines; `promptEditor` dynamically grows up to 6 lines on tall displays while keeping exact screen height with zero dead rows.
@@ -297,6 +297,11 @@ DZ HARNESS launches directly into a **headerless, full-viewport terminal workspa
 | `/tools` | — | Session | `Ctrl+O` | Expand or collapse tool card details |
 | `/steps` | `/todos`, `/checklist` | Session | `Alt+S` | Show/hide pinned live step checklist tray |
 | `/attach <path>` | — | Prompt | — | Attach local file or image to next prompt |
+| `/preview <path>` | `/media`, `/img` | Prompt | — | Open zoomable image/media preview viewer |
+| `/stash` | — | Prompt | — | Save or restore prompt drafts (with per-tab draft sync) |
+| `/free` | — | Agent | — | Pick zero-cost / `:free` models |
+| `/experiments` | — | System | — | Toggle experimental runtime feature flags |
+| `/devtools` | — | System | — | Toggle live runtime heap/goroutine/tab status bar |
 | `/subagents` | — | Agent | — | Inspect child/subagent sessions live |
 | `/terminal` | `/pty`, `/term`, `/console` | System | `Alt+X` | Open raw `/dev/ptmx` interactive shell modal |
 | `/lsp` | — | Agent | — | Inspect warm LSP servers & diagnostics |
@@ -317,30 +322,46 @@ DZ HARNESS launches directly into a **headerless, full-viewport terminal workspa
 | `/reload` | — | System | — | Reload server configuration & agents |
 | `/pair` | `/web` | System | — | Generate one-time browser pairing URL |
 | `/clear` | — | Session | — | Clear screen transcript or start fresh |
-| `/help` | — | System | `?` | Show keybinds and all 42 slash commands |
+| `/help` | — | System | `?` | Show keybinds and all 47 slash commands |
 | `/exit` | `/quit`, `/q` | System | `Ctrl+C` | Quit DZ HARNESS |
 
 </details>
 
 ---
 
-## 🛠️ Built-In Tools (13)
+## 🛠️ Built-In Tools (31 + Permanent MCPs)
 
 | Tool | Purpose |
 |---|---|
-| `read` | Line-numbered file reads with `offset` and `limit` |
+| `read` | Line-numbered text, image (PNG/JPEG/GIF/WEBP multimodal), and PDF extraction |
 | `write` | Create or overwrite files with automatic parent directory creation |
 | `edit` | Exact string replacement with single/multi-occurrence safety checks |
+| `multiedit` | Apply multiple sequential edits to a single file |
 | `patch` | Structured multi-file patch engine (`Add` / `Update` / `Delete` / `Move`) + unified diff fallback |
+| `list` | Tree-structured directory listing with depth limits |
 | `glob` | Fast workspace file matching |
 | `grep` | Regex content search across non-binary files |
-| `shell` | Execute shell commands with timeout & output capping |
-| `webfetch` | Fetch HTTP/HTTPS pages directly with size limits |
+| `shell` | Execute shell commands with timeout & full disk spill-to-file on large output |
+| `webfetch` | Fetch HTTP/HTTPS URLs with automatic HTML-to-Markdown conversion |
 | `websearch` | Web search supporting Exa API key or keyless HTML fallback |
-| `todowrite` | Track structured multi-step task checklists per workspace |
+| `todowrite` / `todoread` | Track and read structured multi-step task checklists per workspace |
+| `lsp` | Code intelligence (`diagnostics`, `symbols`, `hover`, `definition`, `references`, `completion`) |
 | `question` | Queue clarifying structured prompts |
+| `classify` | Present structured single/multi-choice classification prompts |
 | `skill` | Discover and load local `SKILL.md` workflow instructions |
 | `subagent` | Delegate subtasks to focused child runs (`--agent <type>`) |
+| `session_search` | Search past sessions and transcripts by keywords or ID |
+| `cross_session` | Create, prompt, or interrupt sibling sessions |
+| `cd` | Change active working directory mid-session |
+| `workspace` | Rename/move sessions, manage git worktrees, and search models |
+| `wait` / `cancel` | Wait for or cancel active background jobs and sessions |
+| `env_secret` | Interactive secret prompt & encrypted/vaulted storage without chat leak |
+| `mcp_resources` | List and read resources exposed by configured MCP servers |
+| `artifact` | Create, read, update, list, and serve live HTML/web artifacts |
+| `image_generate` | Generate images via OpenAI-compatible or Gemini multimodal models |
+| `video_generate` | Start asynchronous video generation via Google Veo or compatible APIs |
+| `automation` | Create, pause, resume, run, or delete scheduled cron/interval automations |
+| `codemode` | Execute async JavaScript pipelines in Bun/Node with `tools.<name>(args)` bridge |
 
 ---
 

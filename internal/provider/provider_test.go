@@ -557,3 +557,55 @@ func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
 		t.Fatalf("expected Anthropic default thinking + 400 fallback, got calls=%d res=%+v err=%v", antCalls, resA, err)
 	}
 }
+
+func TestOpenAIResponsesSSEAndMedia(t *testing.T) {
+	var seenPath string
+	var seenReq map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/responses" {
+			_ = json.Unmarshal(b, &seenReq)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking step\"}\n\n" +
+					"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello world\"}\n\n" +
+					"data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_r1\",\"name\":\"read\"}}\n\n" +
+					"data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"filePath\\\":\\\"main.go\\\"}\"}\n\n" +
+					"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":8}}}\n\n",
+			))
+			return
+		}
+		if r.URL.Path == "/images/generations" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"b64_json":"aGVsbG8="}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	cfg := map[string]any{
+		"variant": "high",
+		"provider": map[string]any{
+			"openai": map[string]any{"api": srv.URL, "options": map[string]any{"apiKey": "k"}},
+		},
+	}
+	res, err := c.Complete(context.Background(), "openai", "gpt-5-codex", cfg, []Message{{Role: "user", Content: "check"}}, []ToolSpec{{Name: "read", Description: "r", Parameters: map[string]any{"type": "object"}}}, nil)
+	if err != nil {
+		t.Fatalf("responses complete failed: %v", err)
+	}
+	if seenPath != "/responses" || seenReq["reasoning"] == nil {
+		t.Fatalf("expected /responses with reasoning, got path=%s req=%#v", seenPath, seenReq)
+	}
+	if res.Reasoning != "thinking step" || res.Text != "Hello world" || len(res.ToolCalls) != 1 || res.ToolCalls[0].ID != "call_r1" {
+		t.Fatalf("unexpected responses result: %+v", res)
+	}
+
+	outDir := t.TempDir()
+	imgRes, err := c.GenerateImage(context.Background(), "openai", "gpt-image-1", cfg, "a sunset", "1024x1024", outDir)
+	if err != nil || imgRes.FilePath == "" || imgRes.Base64 != "aGVsbG8=" {
+		t.Fatalf("GenerateImage failed: res=%+v err=%v", imgRes, err)
+	}
+}

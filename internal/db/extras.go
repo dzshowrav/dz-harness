@@ -351,6 +351,33 @@ func (s *Store) UpdateAutomationStatus(id, status string) error {
 	return err
 }
 
+func (s *Store) GetAutomation(id string) (*AutomationRecord, error) {
+	var r AutomationRecord
+	err := s.SQL.QueryRow(`SELECT id, project_id, directory, name, trigger, tz, action, status, time_created, time_updated FROM automation WHERE id = ?`, id).
+		Scan(&r.ID, &r.ProjectID, &r.Directory, &r.Name, &r.Trigger, &r.TZ, &r.Action, &r.Status, &r.Time.Created, &r.Time.Updated)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) UpdateAutomation(id string, name, trigger, tz, action *string) (*AutomationRecord, error) {
+	now := time.Now().UnixMilli()
+	if name != nil {
+		_, _ = s.SQL.Exec(`UPDATE automation SET name = ?, time_updated = ? WHERE id = ?`, *name, now, id)
+	}
+	if trigger != nil {
+		_, _ = s.SQL.Exec(`UPDATE automation SET trigger = ?, time_updated = ? WHERE id = ?`, *trigger, now, id)
+	}
+	if tz != nil {
+		_, _ = s.SQL.Exec(`UPDATE automation SET tz = ?, time_updated = ? WHERE id = ?`, *tz, now, id)
+	}
+	if action != nil {
+		_, _ = s.SQL.Exec(`UPDATE automation SET action = ?, time_updated = ? WHERE id = ?`, *action, now, id)
+	}
+	return s.GetAutomation(id)
+}
+
 func (s *Store) DeleteAutomation(id string) error {
 	_, err := s.SQL.Exec(`DELETE FROM automation WHERE id = ?`, id)
 	return err
@@ -534,6 +561,41 @@ func (s *Store) CreateArtifact(a ArtifactRecord) (ArtifactRecord, error) {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ID, a.ProjectID, nullableStr(a.SessionID), a.Directory, a.Provider, a.Title, a.Entry, a.URL, nullableStr(a.Visibility), nullableStr(a.Destination), a.Manifest, now, now)
 	return a, err
+}
+
+func (s *Store) GetArtifact(id string) (*ArtifactRecord, error) {
+	var r ArtifactRecord
+	err := s.SQL.QueryRow(`SELECT id, project_id, COALESCE(session_id, ''), directory, provider, title, entry, url, COALESCE(visibility, ''), COALESCE(destination, ''), manifest, time_created, time_updated FROM artifact WHERE id = ?`, id).
+		Scan(&r.ID, &r.ProjectID, &r.SessionID, &r.Directory, &r.Provider, &r.Title, &r.Entry, &r.URL, &r.Visibility, &r.Destination, &r.Manifest, &r.Time.Created, &r.Time.Updated)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) UpdateArtifact(id string, title, entry, urlStr, manifest *string) (*ArtifactRecord, error) {
+	now := time.Now().UnixMilli()
+	if title != nil {
+		if _, err := s.SQL.Exec(`UPDATE artifact SET title = ?, time_updated = ? WHERE id = ?`, *title, now, id); err != nil {
+			return nil, err
+		}
+	}
+	if entry != nil {
+		if _, err := s.SQL.Exec(`UPDATE artifact SET entry = ?, time_updated = ? WHERE id = ?`, *entry, now, id); err != nil {
+			return nil, err
+		}
+	}
+	if urlStr != nil {
+		if _, err := s.SQL.Exec(`UPDATE artifact SET url = ?, time_updated = ? WHERE id = ?`, *urlStr, now, id); err != nil {
+			return nil, err
+		}
+	}
+	if manifest != nil {
+		if _, err := s.SQL.Exec(`UPDATE artifact SET manifest = ?, time_updated = ? WHERE id = ?`, *manifest, now, id); err != nil {
+			return nil, err
+		}
+	}
+	return s.GetArtifact(id)
 }
 
 func (s *Store) DeleteArtifact(id string) error {

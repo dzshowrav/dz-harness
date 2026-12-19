@@ -415,3 +415,37 @@ func ListResources(ctx context.Context, serverName string, cfgEntry map[string]a
 	}
 	return out, nil
 }
+
+// ReadResource reads a specific MCP resource URI via `resources/read`.
+func ReadResource(ctx context.Context, cfgEntry map[string]any, uri string) (string, error) {
+	msg, err := callServer(ctx, cfgEntry, "resources/read", map[string]any{"uri": uri})
+	if err != nil {
+		return "", err
+	}
+	res, _ := msg["result"].(map[string]any)
+	contents, _ := res["contents"].([]any)
+	if len(contents) == 0 {
+		jb, _ := json.Marshal(res)
+		return string(jb), nil
+	}
+	var out []string
+	for _, c := range contents {
+		m, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, ok := m["text"].(string); ok && t != "" {
+			out = append(out, t)
+			continue
+		}
+		if blob, ok := m["blob"].(string); ok && blob != "" {
+			mime, _ := m["mimeType"].(string)
+			out = append(out, fmt.Sprintf("[binary resource %s, %d base64 chars]", mime, len(blob)))
+		}
+	}
+	if len(out) > 0 {
+		return strings.Join(out, "\n"), nil
+	}
+	jb, _ := json.Marshal(res)
+	return string(jb), nil
+}

@@ -223,7 +223,7 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		t.Fatalf("expected %d slash commands, got %d", wantTotal, len(m.acItems))
 	}
 	tallView := m.View()
-	if !strings.Contains(tallView, "Slash Commands (1–8 of 43) ▼") || !strings.Contains(tallView, "1/43") {
+	if !strings.Contains(tallView, fmt.Sprintf("Slash Commands (1–8 of %d) ▼", wantTotal)) || !strings.Contains(tallView, fmt.Sprintf("1/%d", wantTotal)) {
 		t.Fatalf("expected compact 8-row slash popup header & counter on tall screen; got:\n%s", tallView)
 	}
 	// Sidebar remains intact when slash popup opens on wide terminal
@@ -234,15 +234,16 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 	// Short terminal scrolls cleanly and reaches the last command (/deploy)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	shortView := m.View()
-	if !strings.Contains(shortView, "of 43) ▼") || !strings.Contains(shortView, "1/43") {
-		t.Fatalf("expected scroll indicator 'of 43) ▼' on 80x24 screen; got:\n%s", shortView)
+	if !strings.Contains(shortView, fmt.Sprintf("of %d) ▼", wantTotal)) || !strings.Contains(shortView, fmt.Sprintf("1/%d", wantTotal)) {
+		t.Fatalf("expected scroll indicator 'of %d) ▼' on 80x24 screen; got:\n%s", wantTotal, shortView)
 	}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 8; i++ {
 		m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
 	}
 	endView := m.View()
-	if !strings.Contains(endView, "43/43") || !strings.Contains(endView, "▲") || !strings.Contains(endView, "/deploy") || !strings.Contains(endView, "/exit") {
-		t.Fatalf("expected PgDown to reach last commands (/exit, /deploy, 43/43, ▲); got:\n%s", endView)
+	wantEnd := fmt.Sprintf("%d/%d", wantTotal, wantTotal)
+	if !strings.Contains(endView, wantEnd) || !strings.Contains(endView, "▲") || !strings.Contains(endView, "/deploy") || !strings.Contains(endView, "/exit") {
+		t.Fatalf("expected PgDown to reach last commands (/exit, /deploy, %s, ▲); got:\n%s", wantEnd, endView)
 	}
 
 	// Typing filters and resets selection index
@@ -256,8 +257,8 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 	m.syncAutocomplete()
 	m.openOverlay(overlayCommands)
 	palView := m.View()
-	if !strings.Contains(palView, "of 43)") || !strings.Contains(palView, "1/43") {
-		t.Fatalf("expected command palette to show all 43 commands counter; got:\n%s", palView)
+	if !strings.Contains(palView, fmt.Sprintf("of %d)", wantTotal)) || !strings.Contains(palView, fmt.Sprintf("1/%d", wantTotal)) {
+		t.Fatalf("expected command palette to show all %d commands counter; got:\n%s", wantTotal, palView)
 	}
 }
 

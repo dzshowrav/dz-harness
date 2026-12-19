@@ -52,6 +52,31 @@ func renderMarkdown(raw string, width int, pal Palette, findQuery string) string
 		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 
+		// Display math block $$ ... $$
+		if strings.HasPrefix(trimmed, "$$") {
+			if strings.HasSuffix(trimmed, "$$") && len(trimmed) > 4 {
+				expr := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+				out = append(out, renderMathExpr(expr, pal, true))
+				i++
+				continue
+			}
+			i++
+			var mathLines []string
+			for i < len(lines) && !strings.HasSuffix(strings.TrimSpace(lines[i]), "$$") {
+				mathLines = append(mathLines, lines[i])
+				i++
+			}
+			if i < len(lines) {
+				tail := strings.TrimSuffix(strings.TrimSpace(lines[i]), "$$")
+				if strings.TrimSpace(tail) != "" {
+					mathLines = append(mathLines, tail)
+				}
+				i++
+			}
+			out = append(out, renderMathExpr(strings.Join(mathLines, " "), pal, true))
+			continue
+		}
+
 		// Fenced code block
 		if strings.HasPrefix(trimmed, "```") {
 			lang := strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
@@ -312,9 +337,25 @@ func renderInlineMD(line string, pal Palette, findQuery string) string {
 				continue
 			}
 		}
+		// Inline math $...$ (require non-space after opening $ and non-space before closing $)
+		if rs[i] == '$' && i+2 < n && rs[i+1] != ' ' && rs[i+1] != '$' {
+			end := -1
+			for j := i + 1; j < n; j++ {
+				if rs[j] == '$' && rs[j-1] != ' ' && rs[j-1] != '\\' {
+					end = j
+					break
+				}
+			}
+			if end > i+1 {
+				expr := string(rs[i+1 : end])
+				sb.WriteString(renderMathExpr(expr, pal, false))
+				i = end + 1
+				continue
+			}
+		}
 		// Collect plain run until next special token
 		start := i
-		for i < n && rs[i] != '`' && rs[i] != '*' && rs[i] != '[' {
+		for i < n && rs[i] != '`' && rs[i] != '*' && rs[i] != '[' && rs[i] != '$' {
 			i++
 		}
 		if i == start {

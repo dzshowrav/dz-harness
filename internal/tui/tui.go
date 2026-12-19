@@ -74,6 +74,9 @@ const (
 	overlayMemory
 	overlayThoughts
 	overlayBrowser
+	overlayStash
+	overlayExperiments
+	overlayMedia
 )
 
 type animTickMsg struct{}
@@ -253,6 +256,13 @@ type tuiModel struct {
 	seqState          thinking.SessionState
 	browserStatus     browser.StatusInfo
 	subagents         []db.SessionInfo
+	draftBySession    map[string]string
+	stashEntries      []stashEntry
+	inlineMath        bool
+	freeModelsOnly    bool
+	showDevTools      bool
+	mediaPath         string
+	mediaZoom         int
 
 	eventCh chan tea.Msg
 }
@@ -319,6 +329,12 @@ func Run(ctx context.Context, opts Options) error {
 	if v, ok := cliCfg["autoMemory"].(bool); ok {
 		autoMemory = v
 	}
+	inlineMath := true
+	if v, ok := cliCfg["inlineMath"].(bool); ok {
+		inlineMath = v
+	}
+	freeModelsOnly, _ := cliCfg["freeModelsOnly"].(bool)
+	showDevTools, _ := cliCfg["showDevTools"].(bool)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -400,6 +416,12 @@ func Run(ctx context.Context, opts Options) error {
 		pinnedSessions: loadStringSet(cliCfg, "pinnedSessions"),
 		pinnedModels:   loadStringSet(cliCfg, "pinnedModels"),
 		autoMemory:     autoMemory,
+		inlineMath:     inlineMath,
+		freeModelsOnly: freeModelsOnly,
+		showDevTools:   showDevTools,
+		draftBySession: map[string]string{},
+		stashEntries:   loadStashEntries(),
+		mediaZoom:      1,
 		memScope:       "all",
 		memInput:       memIn,
 		animations:     animations,
@@ -853,7 +875,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.branch = msg.Branch
 		}
 		if msg.Session.ID != "" {
+			if m.sessionID != "" && m.sessionID != msg.Session.ID {
+				m.saveCurrentDraft()
+			}
 			m.sessionID = msg.Session.ID
+			m.restoreSessionDraft(msg.Session.ID)
 			m.sesTitle = msg.Session.Title
 			m.tokensIn = msg.Session.Tokens.Input
 			m.tokensOut = msg.Session.Tokens.Output
@@ -960,7 +986,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sesTitle = msg.Title
 		}
 		if msg.Session != nil && msg.Session.ID != "" {
+			m.saveCurrentDraft()
 			m.sessionID = msg.Session.ID
+			m.restoreSessionDraft(msg.Session.ID)
 			m.sesTitle = msg.Session.Title
 			m.entries = nil
 			m.trackTab(*msg.Session)
@@ -1116,6 +1144,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if idx >= 0 && idx < len(m.openTabs) {
 				target := m.openTabs[idx].ID
 				if target != "" && target != m.sessionID {
+					m.saveCurrentDraft()
 					cmds = append(cmds, m.loadSessionCmd(target))
 					return m, tea.Batch(cmds...)
 				}
@@ -1808,6 +1837,43 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		m.attachments = append(m.attachments, target)
 		m.resizeLayout()
 		*cmds = append(*cmds, m.setToast("Attached: "+filepath.Base(target)))
+	case "preview", "media", "img":
+		target := argStr
+		if target == "" && len(m.attachments) > 0 {
+			target = m.attachments[len(m.attachments)-1]
+		}
+		if target == "" {
+			*cmds = append(*cmds, m.setToast("Usage: /preview <image-path> (or attach an image first)"))
+			return false
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(m.dir, target)
+		}
+		m.mediaPath = target
+		if m.mediaZoom < 1 {
+			m.mediaZoom = 1
+		}
+		m.overlay = overlayMedia
+	case "stash":
+		act := strings.ToLower(strings.TrimSpace(argStr))
+		if act == "save" || act == "push" {
+			if !m.stashCurrentPrompt(cmds) {
+				*cmds = append(*cmds, m.setToast("Prompt is empty; nothing to stash"))
+			}
+			return false
+		}
+		m.stashEntries = loadStashEntries()
+		m.openOverlay(overlayStash)
+	case "free":
+		m.freeModelsOnly = true
+		m.openOverlay(overlayModels)
+	case "experiments":
+		m.openOverlay(overlayExperiments)
+	case "devtools":
+		m.showDevTools = !m.showDevTools
+		m.saveCLISetting("showDevTools", m.showDevTools)
+		m.resizeLayout()
+		*cmds = append(*cmds, m.setToast(fmt.Sprintf("DevTools bar: %v", m.showDevTools)))
 	case "subagents":
 		*cmds = append(*cmds, m.loadSubagentsCmd())
 		m.openOverlay(overlaySubagents)
@@ -2051,6 +2117,9 @@ func (m *tuiModel) overlayItems() []overlayItem {
 		connected := m.connectedProviderSet()
 		var favs, conn, rest []overlayItem
 		for _, mod := range m.models {
+			if m.freeModelsOnly && !mod.Free {
+				continue
+			}
 			ref := mod.ProviderID + "/" + mod.ID
 			if q != "" && !strings.Contains(strings.ToLower(ref), q) {
 				continue
@@ -2313,6 +2382,43 @@ func (m *tuiModel) overlayItems() []overlayItem {
 				items = append(items, overlayItem{Label: opt.Label, Hint: hint, Value: opt.ID})
 			}
 		}
+	case overlayStash:
+		if strings.TrimSpace(m.input.Value()) != "" || len(m.attachments) > 0 {
+			items = append(items, overlayItem{Label: "+ Stash current draft", Hint: "save", Value: "__stash_now__"})
+		}
+		for i := len(m.stashEntries) - 1; i >= 0; i-- {
+			st := m.stashEntries[i]
+			preview := strings.ReplaceAll(strings.TrimSpace(st.Input), "\n", " ")
+			if preview == "" && len(st.Files) > 0 {
+				preview = fmt.Sprintf("[%d attachment(s)]", len(st.Files))
+			}
+			if q == "" || strings.Contains(strings.ToLower(preview), q) {
+				items = append(items, overlayItem{
+					Label: truncateStr(preview, 44),
+					Hint:  formatRelTimeShort(st.Timestamp),
+					Value: st.ID,
+				})
+			}
+		}
+	case overlayExperiments:
+		for _, exp := range builtinExperiments {
+			var on bool
+			switch exp.ID {
+			case "inlineMath":
+				on = m.inlineMath
+			case "freeModelsOnly":
+				on = m.freeModelsOnly
+			case "showDevTools":
+				on = m.showDevTools
+			}
+			hint := "off"
+			if on {
+				hint = "ON"
+			}
+			if q == "" || strings.Contains(strings.ToLower(exp.Title+" "+exp.Desc), q) {
+				items = append(items, overlayItem{Label: exp.Title, Hint: hint, Value: exp.ID})
+			}
+		}
 	}
 	return items
 }
@@ -2329,6 +2435,9 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 	}
 	if m.overlay == overlayBrowser {
 		return m.handleBrowserKey(msg, cmds)
+	}
+	if m.overlay == overlayMedia {
+		return m.handleMediaKey(msg)
 	}
 	if m.overlay == overlayLSP {
 		switch msg.String() {
@@ -2457,7 +2566,37 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			m.saveCLISetting("pinnedSessions", saveStringSetSlice(m.pinnedSessions))
 			return nil
 		}
+	case "ctrl+g":
+		if m.overlay == overlayModels {
+			m.freeModelsOnly = !m.freeModelsOnly
+			m.saveCLISetting("freeModelsOnly", m.freeModelsOnly)
+			m.overlayIndex = 0
+			state := "All models"
+			if m.freeModelsOnly {
+				state = "Free models only"
+			}
+			*cmds = append(*cmds, m.setToast(state))
+			return nil
+		}
 	case "ctrl+d":
+		if m.overlay == overlayStash && m.overlayIndex < len(items) {
+			sid := items[m.overlayIndex].Value
+			if sid != "__stash_now__" {
+				kept := make([]stashEntry, 0, len(m.stashEntries))
+				for _, e := range m.stashEntries {
+					if e.ID != sid {
+						kept = append(kept, e)
+					}
+				}
+				m.stashEntries = kept
+				saveStashEntries(kept)
+				if m.overlayIndex >= len(m.stashEntries) && m.overlayIndex > 0 {
+					m.overlayIndex--
+				}
+				*cmds = append(*cmds, m.setToast("Deleted stash entry"))
+				return nil
+			}
+		}
 		if m.overlay == overlaySessions && m.sessionRenameID == "" && m.overlayIndex < len(items) {
 			sid := items[m.overlayIndex].Value
 			next := make([]db.SessionInfo, 0, len(m.sessions))
@@ -2879,6 +3018,36 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			return textinput.Blink
 		case overlayVariants:
 			m.applyVariant(sel.Value, cmds)
+		case overlayStash:
+			if sel.Value == "__stash_now__" {
+				m.stashCurrentPrompt(cmds)
+			} else {
+				for _, st := range m.stashEntries {
+					if st.ID == sel.Value {
+						m.input.SetValue(st.Input)
+						m.input.CursorEnd()
+						m.attachments = append([]string{}, st.Files...)
+						m.resizeLayout()
+						*cmds = append(*cmds, m.setToast("Restored stashed draft"))
+						break
+					}
+				}
+			}
+		case overlayExperiments:
+			switch sel.Value {
+			case "inlineMath":
+				m.inlineMath = !m.inlineMath
+				m.saveCLISetting("inlineMath", m.inlineMath)
+			case "freeModelsOnly":
+				m.freeModelsOnly = !m.freeModelsOnly
+				m.saveCLISetting("freeModelsOnly", m.freeModelsOnly)
+			case "showDevTools":
+				m.showDevTools = !m.showDevTools
+				m.saveCLISetting("showDevTools", m.showDevTools)
+				m.resizeLayout()
+			}
+			m.openOverlay(overlayExperiments)
+			return textinput.Blink
 		}
 		m.refreshViewport()
 		return tea.Batch(*cmds...)
@@ -3000,13 +3169,17 @@ func (m *tuiModel) resizeLayout() {
 	m.filterInput.Width = maxInt(16, modalW-10)
 
 	const footerH = 1
+	devToolsH := 0
+	if m.showDevTools {
+		devToolsH = 1
+	}
 	footerGap := 0
 	if m.height >= 20 {
 		footerGap = 1
 	}
 	trayH := m.trayHeight(mainW)
 	m.lastTrayH = trayH
-	vpH := m.height - m.tabBarHeight() - trayH - m.promptBoxHeight() - footerGap - footerH
+	vpH := m.height - m.tabBarHeight() - trayH - m.promptBoxHeight() - footerGap - devToolsH - footerH
 	if vpH < 4 {
 		vpH = 4
 	}
@@ -3331,6 +3504,9 @@ func (m *tuiModel) View() string {
 	} else {
 		footer = m.renderDynamicFooter(totalW)
 	}
+	if m.showDevTools {
+		footer = lipgloss.JoinVertical(lipgloss.Left, m.renderDevToolsBar(totalW+2), footer)
+	}
 
 	var screen string
 	if m.tabBarHeight() > 0 {
@@ -3393,6 +3569,9 @@ func (m *tuiModel) renderOverlay() string {
 	}
 	if m.overlay == overlayBrowser {
 		return m.renderBrowserModal()
+	}
+	if m.overlay == overlayMedia {
+		return m.renderMediaModal()
 	}
 	if m.overlay == overlayLSP {
 		return m.renderLSPModal()
@@ -3477,7 +3656,11 @@ func (m *tuiModel) renderOverlay() string {
 	title := "Command Palette"
 	switch m.overlay {
 	case overlayModels:
-		title = "Select Model (Ctrl+F pin ★)"
+		if m.freeModelsOnly {
+			title = "Select Model [FREE ONLY] (Ctrl+G all · Ctrl+F pin ★)"
+		} else {
+			title = "Select Model (Ctrl+G free · Ctrl+F pin ★)"
+		}
 	case overlayAgents:
 		title = "Select Agent"
 	case overlaySessions:
@@ -3525,6 +3708,10 @@ func (m *tuiModel) renderOverlay() string {
 		}
 	case overlayVariants:
 		title = "Select Thinking Level"
+	case overlayStash:
+		title = "Prompt Stash (Enter restore · Ctrl+D del)"
+	case overlayExperiments:
+		title = "Experimental Feature Flags"
 	}
 
 	modalW := minInt(70, maxInt(34, m.width-4))

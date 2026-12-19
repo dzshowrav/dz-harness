@@ -100,11 +100,12 @@ func Specs() []provider.ToolSpec {
 		},
 		{
 			Name:        "webfetch",
-			Description: "Fetch contents of a URL.",
+			Description: "Fetch contents of a URL and return Markdown or raw text.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"url": map[string]any{"type": "string"},
+					"url":    map[string]any{"type": "string"},
+					"format": map[string]any{"type": "string", "description": "Output format: markdown (default), text, or html"},
 				},
 				"required": []string{"url"},
 			},
@@ -143,25 +144,7 @@ func Execute(ctx context.Context, baseDir, name string, input map[string]any) (s
 		if err != nil {
 			return "", nil, err
 		}
-		lines := strings.Split(string(data), "\n")
-		offset := intArg("offset", 1)
-		if offset < 1 {
-			offset = 1
-		}
-		limit := intArg("limit", 2000)
-		start := offset - 1
-		if start > len(lines) {
-			start = len(lines)
-		}
-		end := start + limit
-		if end > len(lines) {
-			end = len(lines)
-		}
-		var b strings.Builder
-		for i := start; i < end; i++ {
-			fmt.Fprintf(&b, "%d: %s\n", i+1, lines[i])
-		}
-		return b.String(), map[string]any{"filePath": fp}, nil
+		return readMediaOrText(ctx, fp, data, intArg("offset", 1), intArg("limit", 2000))
 
 	case "write":
 		fp := resolvePath(strArg("filePath", "file_path", "path"))
@@ -289,9 +272,9 @@ func Execute(ctx context.Context, baseDir, name string, input map[string]any) (s
 		cmd.Stderr = &buf
 		err := cmd.Run()
 		out := buf.String()
-		if len(out) > 64*1024 {
-			out = out[:64*1024] + "\n... (truncated)"
-		}
+		var outFile string
+		var truncated bool
+		out, outFile, truncated = spillShellOutput(out)
 		exitCode := 0
 		if err != nil {
 			if ee, ok := err.(*exec.ExitError); ok {
@@ -301,6 +284,12 @@ func Execute(ctx context.Context, baseDir, name string, input map[string]any) (s
 			}
 		}
 		meta := map[string]any{"exit": exitCode}
+		if truncated {
+			meta["truncated"] = true
+			if outFile != "" {
+				meta["outputFile"] = outFile
+			}
+		}
 		if err != nil {
 			return out, meta, fmt.Errorf("command exited with %d: %s", exitCode, out)
 		}
@@ -308,22 +297,36 @@ func Execute(ctx context.Context, baseDir, name string, input map[string]any) (s
 
 	case "webfetch":
 		target := strArg("url")
+		format := strings.ToLower(strings.TrimSpace(strArg("format")))
+		if format == "" {
+			format = "markdown"
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
 			return "", nil, err
 		}
 		req.Header.Set("User-Agent", "dz-harness/2.6.4")
+		req.Header.Set("Accept", "text/markdown, text/html;q=0.9, application/json;q=0.8, */*;q=0.7")
 		client := &http.Client{Timeout: 30 * time.Second}
 		resp, err := client.Do(req)
 		if err != nil {
 			return "", nil, err
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 		if err != nil {
 			return "", nil, err
 		}
-		return string(body), map[string]any{"status": resp.StatusCode}, nil
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		text := string(body)
+		looksHTML := strings.Contains(ct, "html") || strings.Contains(strings.ToLower(text[:min(len(text), 256)]), "<html") || strings.Contains(strings.ToLower(text[:min(len(text), 256)]), "<!doctype html")
+		if looksHTML && format != "html" {
+			text = htmlToMarkdown(text)
+		}
+		if len(text) > 128*1024 {
+			text = text[:128*1024] + "\n... (truncated)"
+		}
+		return text, map[string]any{"status": resp.StatusCode, "contentType": ct, "format": format}, nil
 
 	case "patch", "apply_patch":
 		return executePatch(baseDir, strArg("patchText", "patch"), resolvePath)

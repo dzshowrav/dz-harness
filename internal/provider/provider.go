@@ -287,11 +287,13 @@ func (c *Client) Complete(
 	if tv, ok := cfg["thinking"].(bool); ok {
 		thinkingEnabled = tv
 	}
-	switch wire {
-	case "anthropic":
+	switch {
+	case wire == "anthropic":
 		return c.completeAnthropic(ctx, baseURL, apiKey, modelID, variant, thinkingEnabled, messages, tools, onDelta)
-	case "gemini":
+	case wire == "gemini":
 		return c.completeGemini(ctx, baseURL, apiKey, modelID, variant, thinkingEnabled, messages, tools, onDelta)
+	case shouldUseResponsesAPI(providerID, modelID, wire):
+		return c.completeOpenAIResponses(ctx, baseURL, apiKey, modelID, variant, thinkingEnabled, messages, tools, onDelta)
 	default:
 		return c.completeOpenAI(ctx, baseURL, apiKey, modelID, variant, thinkingEnabled, messages, tools, onDelta)
 	}
@@ -400,6 +402,27 @@ func (c *Client) completeOpenAI(
 			entry["tool_calls"] = tcs
 		}
 		oaiMsgs = append(oaiMsgs, entry)
+		// OpenAI Chat Completions rejects image parts inside role:"tool"; emit a follow-up user turn for image attachments.
+		if m.Role == "tool" && len(m.Images) > 0 {
+			var parts []map[string]any
+			for _, img := range m.Images {
+				mime := img.Mime
+				if mime == "" {
+					mime = "image/png"
+				}
+				if !strings.HasPrefix(mime, "image/") {
+					continue
+				}
+				parts = append(parts, map[string]any{
+					"type":      "image_url",
+					"image_url": map[string]any{"url": "data:" + mime + ";base64," + img.Data},
+				})
+			}
+			if len(parts) > 0 {
+				parts = append([]map[string]any{{"type": "text", "text": "Attached media returned by tool " + m.Name + ":"}}, parts...)
+				oaiMsgs = append(oaiMsgs, map[string]any{"role": "user", "content": parts})
+			}
+		}
 	}
 
 	payload := map[string]any{
@@ -627,10 +650,40 @@ func (c *Client) completeAnthropic(
 		}
 		role := m.Role
 		if role == "tool" {
+			var toolContent any = m.Content
+			if len(m.Images) > 0 {
+				cblocks := []map[string]any{{"type": "text", "text": m.Content}}
+				for _, img := range m.Images {
+					mime := img.Mime
+					if mime == "" {
+						mime = "image/png"
+					}
+					if mime == "application/pdf" {
+						cblocks = append(cblocks, map[string]any{
+							"type": "document",
+							"source": map[string]any{
+								"type":       "base64",
+								"media_type": mime,
+								"data":       img.Data,
+							},
+						})
+					} else {
+						cblocks = append(cblocks, map[string]any{
+							"type": "image",
+							"source": map[string]any{
+								"type":       "base64",
+								"media_type": mime,
+								"data":       img.Data,
+							},
+						})
+					}
+				}
+				toolContent = cblocks
+			}
 			block := map[string]any{
 				"type":        "tool_result",
 				"tool_use_id": m.ToolCallID,
-				"content":     m.Content,
+				"content":     toolContent,
 			}
 			// Merge consecutive tool_result blocks into a single user turn (Anthropic strict role alternation).
 			if len(antMsgs) > 0 && antMsgs[len(antMsgs)-1]["role"] == "user" {
@@ -851,18 +904,28 @@ func (c *Client) completeGemini(
 			part := map[string]any{
 				"functionResponse": fr,
 			}
+			turnParts := []map[string]any{part}
+			for _, img := range m.Images {
+				mime := img.Mime
+				if mime == "" {
+					mime = "image/png"
+				}
+				turnParts = append(turnParts, map[string]any{
+					"inlineData": map[string]any{"mimeType": mime, "data": img.Data},
+				})
+			}
 			// Merge consecutive functionResponse parts into one user turn (strict Gemini alternation).
 			if len(contents) > 0 && contents[len(contents)-1]["role"] == "user" {
 				if existing, ok := contents[len(contents)-1]["parts"].([]map[string]any); ok && len(existing) > 0 {
 					if _, isFR := existing[0]["functionResponse"]; isFR {
-						contents[len(contents)-1]["parts"] = append(existing, part)
+						contents[len(contents)-1]["parts"] = append(existing, turnParts...)
 						continue
 					}
 				}
 			}
 			contents = append(contents, map[string]any{
 				"role":  "user",
-				"parts": []map[string]any{part},
+				"parts": turnParts,
 			})
 			continue
 		}

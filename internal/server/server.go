@@ -32,6 +32,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/paths"
 	"github.com/dzshowrav/dz-harness/internal/plugin"
 	"github.com/dzshowrav/dz-harness/internal/provider"
+	"github.com/dzshowrav/dz-harness/internal/snapshot"
 	"github.com/dzshowrav/dz-harness/internal/thinking"
 	"github.com/dzshowrav/dz-harness/internal/tools"
 	"github.com/dzshowrav/dz-harness/internal/version"
@@ -93,6 +94,8 @@ type Server struct {
 	pendingPerms map[string]*pendingPermission
 	pendingForms map[string][]map[string]any
 	questionChs  map[string]chan string
+	schedOnce    sync.Once
+	schedStop    chan struct{}
 }
 
 // Start creates and starts listening on the HTTP v2 API server.
@@ -131,6 +134,7 @@ func Start(opts Options) (*Server, error) {
 		pendingPerms: map[string]*pendingPermission{},
 		pendingForms: map[string][]map[string]any{},
 		questionChs:  map[string]chan string{},
+		schedStop:    make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -139,6 +143,7 @@ func Start(opts Options) (*Server, error) {
 	go func() {
 		_ = s.httpSrv.Serve(ln)
 	}()
+	s.startAutomationScheduler()
 
 	if opts.RegFile != "" {
 		if err := s.writeRegistration(); err != nil {
@@ -151,6 +156,11 @@ func Start(opts Options) (*Server, error) {
 
 // Close shuts down the server, warm LSP clients, live PTY sessions, browser engine, and removes owned registration.
 func (s *Server) Close() error {
+	s.schedOnce.Do(func() {
+		if s.schedStop != nil {
+			close(s.schedStop)
+		}
+	})
 	s.browserMu.Lock()
 	bEng := s.browserEng
 	s.browserEng = nil
@@ -1089,28 +1099,55 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
 				return
 			}
-			out, _ := exec.Command("git", "-C", ses.Location.Directory, "diff").Output()
-			writeJSON(w, http.StatusOK, map[string]any{"diff": string(out)})
+			out, gitErr := exec.Command("git", "-C", ses.Location.Directory, "diff").Output()
+			diffStr := string(out)
+			if strings.TrimSpace(diffStr) == "" || gitErr != nil {
+				if stack := s.loadSnapStack("snap_undo_" + sid); len(stack) > 0 {
+					if _, snapDiff, _, err := snapshot.Diff(s.Opts.Global.Data, ses.ProjectID, ses.Location.Directory, stack[0].PreHash); err == nil && strings.TrimSpace(snapDiff) != "" {
+						diffStr = snapDiff
+					}
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"diff": diffStr})
 		case "revert":
-			if _, err := s.Opts.Store.GetSession(sid); err != nil {
+			ses, err := s.Opts.Store.GetSession(sid)
+			if err != nil || ses == nil {
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
 				return
 			}
 			switch r.Method {
 			case http.MethodPost:
+				var filesReverted []string
+				if snap, ok := s.popSnapStack("snap_undo_" + sid); ok && snap.PreHash != "" {
+					curHash, _ := snapshot.Track(s.Opts.Global.Data, ses.ProjectID, snap.WorkDir)
+					if restored, err := snapshot.Restore(s.Opts.Global.Data, ses.ProjectID, snap.WorkDir, snap.PreHash); err == nil {
+						filesReverted = restored
+					}
+					if curHash == "" {
+						curHash = snap.PostHash
+					}
+					s.pushSnapStack("snap_redo_"+sid, turnSnapEntry{PreHash: snap.PreHash, PostHash: curHash, WorkDir: snap.WorkDir})
+				}
 				reverted, remaining, err := s.Opts.Store.RevertSessionLastTurn(sid)
 				if err != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 					return
 				}
-				writeJSON(w, http.StatusOK, map[string]any{"reverted": reverted, "messages": remaining})
+				writeJSON(w, http.StatusOK, map[string]any{"reverted": reverted, "messages": remaining, "filesReverted": filesReverted})
 			case http.MethodDelete:
+				var filesRestored []string
+				if snap, ok := s.popSnapStack("snap_redo_" + sid); ok && snap.PostHash != "" {
+					if restored, err := snapshot.Restore(s.Opts.Global.Data, ses.ProjectID, snap.WorkDir, snap.PostHash); err == nil {
+						filesRestored = restored
+					}
+					s.pushSnapStack("snap_undo_"+sid, snap)
+				}
 				restored, all, err := s.Opts.Store.UnrevertSession(sid)
 				if err != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 					return
 				}
-				writeJSON(w, http.StatusOK, map[string]any{"restored": restored, "messages": all})
+				writeJSON(w, http.StatusOK, map[string]any{"restored": restored, "messages": all, "filesRestored": filesRestored})
 			default:
 				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
 			}
@@ -1650,6 +1687,18 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	}()
 
 	loc := &db.LocationRef{Directory: ses.Location.Directory}
+	preSnapHash, _ := snapshot.Track(s.Opts.Global.Data, ses.ProjectID, ses.Location.Directory)
+	if preSnapHash != "" {
+		defer func() {
+			postSnapHash, _ := snapshot.Track(s.Opts.Global.Data, ses.ProjectID, ses.Location.Directory)
+			s.pushSnapStack("snap_undo_"+ses.ID, turnSnapEntry{
+				PreHash:  preSnapHash,
+				PostHash: postSnapHash,
+				WorkDir:  ses.Location.Directory,
+			})
+			_ = s.Opts.Store.SetKV("snap_redo_"+ses.ID, "[]")
+		}()
+	}
 	s.publish(Event{Type: "session.inbox.delivered", Location: loc, Data: map[string]any{"sessionID": ses.ID, "inboxID": promptID}})
 	s.publish(Event{Type: "session.execution.started", Location: loc, Data: map[string]any{"sessionID": ses.ID}})
 	// Synchronous prompt.before plugin hooks (rewrite text, inject system note, or block execution).
@@ -1797,7 +1846,8 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 		}
 	}
 
-	toolSpecs := append(tools.Specs(), memory.Specs()...)
+	toolSpecs := append(tools.Specs(), tools.ServerAgentSpecs()...)
+	toolSpecs = append(toolSpecs, memory.Specs()...)
 	toolSpecs = append(toolSpecs, thinking.Spec())
 	toolSpecs = append(toolSpecs, fs.LLMExtraSpecs()...)
 	toolSpecs = append(toolSpecs, browser.Specs()...)
@@ -2000,6 +2050,11 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 					t0 := time.Now()
 					if tc.Name == "sequentialthinking" {
 						out, meta, toolErr = s.seqThink.Process(ses.ID, tc.Input)
+					} else if isServerAgentTool(tc.Name) {
+						out, meta, toolErr = s.executeServerAgentTool(ctx, ses, tc.Name, tc.Input, tc.ID)
+						if toolErr == nil && (tc.Name == "cd" || tc.Name == "workspace") {
+							fsSandbox = fs.NewSandbox(ses.Location.Directory)
+						}
 					} else if browser.IsBrowserTool(tc.Name) {
 						out, meta, toolErr = browser.Execute(ctx, bEng, tc.Name, tc.Input)
 					} else if fs.IsFilesystemTool(tc.Name) {
@@ -2100,7 +2155,13 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 				Name:  tc.Name,
 				State: toolState,
 			})
-			msgs = append(msgs, provider.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: out})
+			var toolImgs []provider.ImagePart
+			if toolErr == nil && meta != nil {
+				if imgs, ok := meta["images"].([]provider.ImagePart); ok && len(imgs) > 0 {
+					toolImgs = imgs
+				}
+			}
+			msgs = append(msgs, provider.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: out, Images: toolImgs})
 		}
 
 		toks := &db.TokenUsage{Input: res.InputTokens, Output: res.OutputTokens}
@@ -2200,4 +2261,41 @@ func (s *Server) configWithCredentials(dir string) map[string]any {
 		}
 	}
 	return cfg
+}
+
+type turnSnapEntry struct {
+	PreHash  string `json:"preHash"`
+	PostHash string `json:"postHash"`
+	WorkDir  string `json:"workDir"`
+}
+
+func (s *Server) loadSnapStack(kvKey string) []turnSnapEntry {
+	raw, ok := s.Opts.Store.GetKV(kvKey)
+	if !ok || raw == "" {
+		return nil
+	}
+	var stack []turnSnapEntry
+	_ = json.Unmarshal([]byte(raw), &stack)
+	return stack
+}
+
+func (s *Server) pushSnapStack(kvKey string, entry turnSnapEntry) {
+	stack := s.loadSnapStack(kvKey)
+	stack = append(stack, entry)
+	if len(stack) > 40 {
+		stack = stack[len(stack)-40:]
+	}
+	b, _ := json.Marshal(stack)
+	_ = s.Opts.Store.SetKV(kvKey, string(b))
+}
+
+func (s *Server) popSnapStack(kvKey string) (turnSnapEntry, bool) {
+	stack := s.loadSnapStack(kvKey)
+	if len(stack) == 0 {
+		return turnSnapEntry{}, false
+	}
+	top := stack[len(stack)-1]
+	b, _ := json.Marshal(stack[:len(stack)-1])
+	_ = s.Opts.Store.SetKV(kvKey, string(b))
+	return top, true
 }

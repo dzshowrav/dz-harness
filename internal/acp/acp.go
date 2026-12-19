@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -27,9 +28,14 @@ type rpcRequest struct {
 
 // Serve runs the Agent Client Protocol ndjson server over stdin/stdout with live SSE streaming updates.
 func Serve(ctx context.Context, ep server.Endpoint) error {
-	scanner := bufio.NewScanner(os.Stdin)
+	return ServeRW(ctx, ep, os.Stdin, os.Stdout)
+}
+
+// ServeRW runs the ACP JSON-RPC 2.0 server over arbitrary reader/writer streams.
+func ServeRW(ctx context.Context, ep server.Endpoint, in io.Reader, out io.Writer) error {
+	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(out)
 	var encMu sync.Mutex
 
 	writeJSON := func(obj any) {
@@ -76,8 +82,16 @@ func Serve(ctx context.Context, ep server.Endpoint) error {
 				},
 				"agentCapabilities": map[string]any{
 					"loadSession": true,
+					"sessionCapabilities": map[string]any{
+						"list":   map[string]any{},
+						"fork":   map[string]any{},
+						"resume": map[string]any{},
+						"delete": map[string]any{},
+					},
 				},
 			}, nil)
+		case "authenticate":
+			reply(req.ID, map[string]any{"authenticated": true}, nil)
 		case "session/new":
 			dir, _ := req.Params["cwd"].(string)
 			if dir == "" {
@@ -92,7 +106,7 @@ func Serve(ctx context.Context, ep server.Endpoint) error {
 			_ = json.NewDecoder(resp.Body).Decode(&ses)
 			_ = resp.Body.Close()
 			reply(req.ID, map[string]any{"sessionId": ses.ID}, nil)
-		case "session/load":
+		case "session/load", "session/resume":
 			sid, _ := req.Params["sessionId"].(string)
 			if sid == "" {
 				reply(req.ID, nil, map[string]any{"code": -32602, "message": "sessionId required"})
@@ -103,15 +117,104 @@ func Serve(ctx context.Context, ep server.Endpoint) error {
 				reply(req.ID, nil, map[string]any{"code": -32000, "message": err.Error()})
 				continue
 			}
-			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
 				reply(req.ID, nil, map[string]any{"code": -32004, "message": fmt.Sprintf("session not found (%d)", resp.StatusCode)})
 				continue
 			}
 			var ses db.SessionInfo
 			_ = json.NewDecoder(resp.Body).Decode(&ses)
-			reply(req.ID, map[string]any{"sessionId": ses.ID, "title": ses.Title, "agent": ses.Agent}, nil)
-		case "session/prompt":
+			_ = resp.Body.Close()
+			reply(req.ID, map[string]any{"sessionId": ses.ID, "title": ses.Title, "agent": ses.Agent, "cwd": ses.Location.Directory}, nil)
+		case "session/list":
+			path := "/api/session"
+			if cwd, _ := req.Params["cwd"].(string); cwd != "" {
+				path += "?directory=" + url.QueryEscape(cwd)
+			}
+			resp, err := ep.Do(http.MethodGet, path, nil, nil)
+			if err != nil {
+				reply(req.ID, nil, map[string]any{"code": -32000, "message": err.Error()})
+				continue
+			}
+			var list []db.SessionInfo
+			_ = json.NewDecoder(resp.Body).Decode(&list)
+			_ = resp.Body.Close()
+			items := make([]map[string]any, 0, len(list))
+			for _, s := range list {
+				items = append(items, map[string]any{
+					"sessionId": s.ID,
+					"title":     s.Title,
+					"cwd":       s.Location.Directory,
+				})
+			}
+			reply(req.ID, map[string]any{"sessions": items}, nil)
+		case "session/fork":
+			sid, _ := req.Params["sessionId"].(string)
+			resp, err := ep.PostJSON("/api/session/"+url.PathEscape(sid)+"/fork", map[string]any{})
+			if err != nil {
+				reply(req.ID, nil, map[string]any{"code": -32000, "message": err.Error()})
+				continue
+			}
+			var ses db.SessionInfo
+			_ = json.NewDecoder(resp.Body).Decode(&ses)
+			_ = resp.Body.Close()
+			reply(req.ID, map[string]any{"sessionId": ses.ID, "title": ses.Title}, nil)
+		case "session/delete", "session/close":
+			sid, _ := req.Params["sessionId"].(string)
+			if sid == "" {
+				reply(req.ID, nil, map[string]any{"code": -32602, "message": "sessionId required"})
+				continue
+			}
+			resp, err := ep.Do(http.MethodDelete, "/api/session/"+url.PathEscape(sid), nil, nil)
+			if err != nil {
+				reply(req.ID, nil, map[string]any{"code": -32000, "message": err.Error()})
+				continue
+			}
+			_ = resp.Body.Close()
+			reply(req.ID, map[string]any{}, nil)
+		case "session/set_mode":
+			sid, _ := req.Params["sessionId"].(string)
+			modeID, _ := req.Params["modeId"].(string)
+			if sid == "" || modeID == "" {
+				reply(req.ID, nil, map[string]any{"code": -32602, "message": "sessionId and modeId required"})
+				continue
+			}
+			b, _ := json.Marshal(map[string]any{"agent": modeID})
+			resp, err := ep.Do(http.MethodPatch, "/api/session/"+url.PathEscape(sid), bytes.NewReader(b), http.Header{"Content-Type": {"application/json"}})
+			if err != nil {
+				reply(req.ID, nil, map[string]any{"code": -32000, "message": err.Error()})
+				continue
+			}
+			_ = resp.Body.Close()
+			reply(req.ID, map[string]any{}, nil)
+		case "session/set_config_option":
+			sid, _ := req.Params["sessionId"].(string)
+			cfgID, _ := req.Params["configId"].(string)
+			val, _ := req.Params["value"].(string)
+			if sid == "" || cfgID == "" {
+				reply(req.ID, nil, map[string]any{"code": -32602, "message": "sessionId and configId required"})
+				continue
+			}
+			var patchBody map[string]any
+			switch cfgID {
+			case "model":
+				if parts := strings.SplitN(val, "/", 2); len(parts) == 2 {
+					patchBody = map[string]any{"model": map[string]any{"providerID": parts[0], "id": parts[1]}}
+				}
+			case "thought_level", "variant":
+				patchBody = map[string]any{"model": map[string]any{"variant": val}}
+			case "mode", "agent":
+				patchBody = map[string]any{"agent": val}
+			}
+			if patchBody != nil {
+				b, _ := json.Marshal(patchBody)
+				resp, err := ep.Do(http.MethodPatch, "/api/session/"+url.PathEscape(sid), bytes.NewReader(b), http.Header{"Content-Type": {"application/json"}})
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+			}
+			reply(req.ID, map[string]any{"configOptions": []map[string]any{}}, nil)
+		case "session/prompt", "_session/steering":
 			sid, _ := req.Params["sessionId"].(string)
 			var text string
 			if promptArr, ok := req.Params["prompt"].([]any); ok {
@@ -122,6 +225,9 @@ func Serve(ctx context.Context, ep server.Endpoint) error {
 						}
 					}
 				}
+			}
+			if text == "" {
+				text, _ = req.Params["text"].(string)
 			}
 			stopReason, err := streamPromptUntilDone(ctx, ep, sid, text, func(upd map[string]any) {
 				notify("session/update", map[string]any{"sessionId": sid, "update": upd})

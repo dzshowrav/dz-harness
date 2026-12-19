@@ -694,6 +694,49 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusOK, map[string]any{"status": "active"})
 			return
 		}
+		if strings.HasSuffix(rest, "/run") {
+			id := strings.TrimSuffix(rest, "/run")
+			rec, err := s.Opts.Store.GetAutomation(id)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			res, err := s.runAutomation(r.Context(), *rec)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "result": res})
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		if r.Method == http.MethodGet {
+			rec, err := s.Opts.Store.GetAutomation(rest)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, rec)
+			return
+		}
+		if r.Method == http.MethodPatch {
+			var body struct {
+				Name    *string `json:"name"`
+				Trigger *string `json:"trigger"`
+				TZ      *string `json:"tz"`
+				Action  *string `json:"action"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			rec, err := s.Opts.Store.UpdateAutomation(rest, body.Name, body.Trigger, body.TZ, body.Action)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, rec)
+			return
+		}
 		if r.Method == http.MethodDelete {
 			_ = s.Opts.Store.DeleteAutomation(rest)
 		}
@@ -746,13 +789,93 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			body.ModelID = "big-pickle"
 		}
 		dir := requestDirectory(r)
-		cfg := config.MergedConfig(s.Opts.Global, dir)
+		cfg := s.configWithCredentials(dir)
 		res, err := s.llm.Complete(r.Context(), body.ProviderID, body.ModelID, cfg, []provider.Message{{Role: "user", Content: body.Prompt}}, nil, nil)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"text": res.Text})
+	})
+	mux.HandleFunc("/api/experimental/generate/image", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Prompt     string `json:"prompt"`
+			ProviderID string `json:"providerID"`
+			ModelID    string `json:"modelID"`
+			Size       string `json:"size"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg := s.configWithCredentials(requestDirectory(r))
+		res, err := s.llm.GenerateImage(r.Context(), body.ProviderID, body.ModelID, cfg, body.Prompt, body.Size, filepath.Join(s.Opts.Global.Data, "media"))
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("/api/experimental/generate/speech", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text       string `json:"text"`
+			ProviderID string `json:"providerID"`
+			ModelID    string `json:"modelID"`
+			Voice      string `json:"voice"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg := s.configWithCredentials(requestDirectory(r))
+		audio, fp, err := s.llm.GenerateSpeech(r.Context(), body.ProviderID, body.ModelID, cfg, body.Text, body.Voice, filepath.Join(s.Opts.Global.Data, "media"))
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"bytes": len(audio), "filePath": fp})
+	})
+	mux.HandleFunc("/api/experimental/generate/transcription", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ProviderID string `json:"providerID"`
+			ModelID    string `json:"modelID"`
+			FilePath   string `json:"filePath"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		raw, err := os.ReadFile(body.FilePath)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg := s.configWithCredentials(requestDirectory(r))
+		txt, err := s.llm.TranscribeAudio(r.Context(), body.ProviderID, body.ModelID, cfg, body.FilePath, raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"text": txt})
+	})
+	mux.HandleFunc("/api/experimental/generate/video", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Prompt      string `json:"prompt"`
+			ProviderID  string `json:"providerID"`
+			ModelID     string `json:"modelID"`
+			AspectRatio string `json:"aspectRatio"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg := s.configWithCredentials(requestDirectory(r))
+		res, err := s.llm.GenerateVideo(r.Context(), body.ProviderID, body.ModelID, cfg, body.Prompt, body.AspectRatio)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	mux.HandleFunc("/api/plugin/check", func(w http.ResponseWriter, r *http.Request) {
@@ -1315,7 +1438,54 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusOK, []string{"local"})
 			return
 		}
+		if idx := strings.Index(rest, "/view/"); idx >= 0 {
+			artID := rest[:idx]
+			rel := filepath.Clean(strings.TrimLeft(rest[idx+len("/view/"):], "/\\"))
+			if rel == "." || rel == "" {
+				rel = "index.html"
+			}
+			if strings.HasPrefix(rel, "..") {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid artifact path"})
+				return
+			}
+			artPath := filepath.Join(s.Opts.Global.Data, "artifacts", artID, rel)
+			if info, err := os.Stat(artPath); err == nil && !info.IsDir() {
+				http.ServeFile(w, r, artPath)
+				return
+			}
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Artifact file not found"})
+			return
+		}
+		if r.Method == http.MethodGet {
+			rec, err := s.Opts.Store.GetArtifact(rest)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Artifact not found"})
+				return
+			}
+			writeJSON(w, http.StatusOK, rec)
+			return
+		}
+		if r.Method == http.MethodPatch {
+			var body struct {
+				Title    *string `json:"title"`
+				Entry    *string `json:"entry"`
+				URL      *string `json:"url"`
+				Manifest *string `json:"manifest"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			rec, err := s.Opts.Store.UpdateArtifact(rest, body.Title, body.Entry, body.URL, body.Manifest)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, rec)
+			return
+		}
 		if r.Method == http.MethodDelete {
+			_ = os.RemoveAll(filepath.Join(s.Opts.Global.Data, "artifacts", rest))
 			_ = s.Opts.Store.DeleteArtifact(rest)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": rest})
 			return

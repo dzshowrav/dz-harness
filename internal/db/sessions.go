@@ -331,6 +331,17 @@ func (s *Store) UpdateSession(id string, title *string, archived *bool, agent *s
 	return nil
 }
 
+// UpdateSessionDirectory moves a session to a new working directory and re-links project_id cleanly.
+func (s *Store) UpdateSessionDirectory(id, dir string) error {
+	pid, _, _, err := s.ResolveProjectID(dir)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	_, err = s.SQL.Exec(`UPDATE session_v2 SET directory = ?, project_id = ?, time_updated = ? WHERE id = ?`, dir, pid, now, id)
+	return err
+}
+
 // DeleteSession deletes a session and its descendant child sessions.
 func (s *Store) DeleteSession(id string) error {
 	res, err := s.SQL.Exec(`DELETE FROM session_v2 WHERE id = ? OR parent_id = ?`, id, id)
