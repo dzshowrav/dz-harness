@@ -205,6 +205,42 @@ func variantBudget(variant string) (effort string, budget int) {
 	}
 }
 
+// thinkingModelSupport checks whether a model ID natively supports reasoning / thinking output.
+func isGeminiThinkingModel(modelID string) bool {
+	ml := strings.ToLower(modelID)
+	return strings.Contains(ml, "gemini-2.5") ||
+		strings.Contains(ml, "gemini-3") ||
+		strings.Contains(ml, "gemini-4") ||
+		strings.Contains(ml, "thinking") ||
+		strings.Contains(ml, "hydrogen")
+}
+
+func isAnthropicThinkingModel(modelID string) bool {
+	ml := strings.ToLower(modelID)
+	return strings.Contains(ml, "claude-3-7") ||
+		strings.Contains(ml, "claude-3.7") ||
+		strings.Contains(ml, "claude-sonnet-4") ||
+		strings.Contains(ml, "claude-opus-4") ||
+		strings.Contains(ml, "claude-haiku-4") ||
+		strings.Contains(ml, "thinking")
+}
+
+func isOpenAIThinkingModel(modelID string) bool {
+	ml := strings.ToLower(modelID)
+	return strings.HasPrefix(ml, "o1") ||
+		strings.HasPrefix(ml, "o3") ||
+		strings.HasPrefix(ml, "o4") ||
+		strings.Contains(ml, "/o1") ||
+		strings.Contains(ml, "/o3") ||
+		strings.Contains(ml, "/o4") ||
+		strings.Contains(ml, "gpt-5") ||
+		strings.Contains(ml, "deepseek-r1") ||
+		strings.Contains(ml, "reasoner") ||
+		strings.Contains(ml, "thinking") ||
+		strings.Contains(ml, "qwq") ||
+		strings.Contains(ml, "qwen3")
+}
+
 // Complete sends a chat completion request and streams or parses the response.
 func (c *Client) Complete(
 	ctx context.Context,
@@ -219,13 +255,17 @@ func (c *Client) Complete(
 		return CompletionResult{}, fmt.Errorf("no API endpoint configured for provider %q", providerID)
 	}
 	variant, _ := cfg["variant"].(string)
+	thinkingEnabled := true
+	if tv, ok := cfg["thinking"].(bool); ok {
+		thinkingEnabled = tv
+	}
 	switch wire {
 	case "anthropic":
-		return c.completeAnthropic(ctx, baseURL, apiKey, modelID, variant, messages, tools, onDelta)
+		return c.completeAnthropic(ctx, baseURL, apiKey, modelID, variant, thinkingEnabled, messages, tools, onDelta)
 	case "gemini":
-		return c.completeGemini(ctx, baseURL, apiKey, modelID, variant, messages, tools, onDelta)
+		return c.completeGemini(ctx, baseURL, apiKey, modelID, variant, thinkingEnabled, messages, tools, onDelta)
 	default:
-		return c.completeOpenAI(ctx, baseURL, apiKey, modelID, variant, messages, tools, onDelta)
+		return c.completeOpenAI(ctx, baseURL, apiKey, modelID, variant, thinkingEnabled, messages, tools, onDelta)
 	}
 }
 
@@ -288,6 +328,7 @@ func (c *Client) doJSONWithRetry(ctx context.Context, endpoint string, body []by
 func (c *Client) completeOpenAI(
 	ctx context.Context,
 	baseURL, apiKey, modelID, variant string,
+	thinkingEnabled bool,
 	messages []Message,
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
@@ -352,13 +393,20 @@ func (c *Client) completeOpenAI(
 		}
 		payload["tools"] = oaiTools
 	}
-	payload["include_reasoning"] = true
+	baseLower := strings.ToLower(baseURL)
+	isOpenRouter := strings.Contains(baseLower, "openrouter.ai")
+	isStrictOpenAI := strings.Contains(baseLower, "api.openai.com")
+	if thinkingEnabled && !isStrictOpenAI {
+		payload["include_reasoning"] = true
+	}
 	if effort, _ := variantBudget(variant); effort != "" {
-		if strings.Contains(strings.ToLower(baseURL), "openrouter.ai") {
+		if isOpenRouter {
 			payload["reasoning"] = map[string]any{"effort": effort}
 		} else if effort != "none" {
 			payload["reasoning_effort"] = effort
 		}
+	} else if thinkingEnabled && isOpenAIThinkingModel(modelID) && !isOpenRouter {
+		payload["reasoning_effort"] = "medium"
 	}
 
 	body, _ := json.Marshal(payload)
@@ -371,6 +419,25 @@ func (c *Client) completeOpenAI(
 		return CompletionResult{}, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusBadRequest {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		errLower := strings.ToLower(string(errBody))
+		if strings.Contains(errLower, "reasoning_effort") || strings.Contains(errLower, "include_reasoning") || strings.Contains(errLower, "reasoning") {
+			_ = resp.Body.Close()
+			delete(payload, "reasoning_effort")
+			delete(payload, "include_reasoning")
+			delete(payload, "reasoning")
+			body, _ = json.Marshal(payload)
+			resp, err = c.doJSONWithRetry(ctx, baseURL+"/chat/completions", body, hdrs)
+			if err != nil {
+				return CompletionResult{}, err
+			}
+			defer resp.Body.Close()
+		} else {
+			return CompletionResult{}, formatProviderError("provider", resp.StatusCode, errBody)
+		}
+	}
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -418,6 +485,8 @@ func (c *Client) completeOpenAI(
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
 					Reasoning        string `json:"reasoning"`
+					Thinking         string `json:"thinking"`
+					Thought          string `json:"thought"`
 					ReasoningDetails []struct {
 						Text    string `json:"text"`
 						Summary string `json:"summary"`
@@ -455,6 +524,10 @@ func (c *Client) completeOpenAI(
 			emit("reasoning", ch.Delta.ReasoningContent)
 		} else if ch.Delta.Reasoning != "" {
 			emit("reasoning", ch.Delta.Reasoning)
+		} else if ch.Delta.Thinking != "" {
+			emit("reasoning", ch.Delta.Thinking)
+		} else if ch.Delta.Thought != "" {
+			emit("reasoning", ch.Delta.Thought)
 		} else {
 			for _, rd := range ch.Delta.ReasoningDetails {
 				if rd.Text != "" {
@@ -510,6 +583,7 @@ func (c *Client) completeOpenAI(
 func (c *Client) completeAnthropic(
 	ctx context.Context,
 	baseURL, apiKey, modelID, variant string,
+	thinkingEnabled bool,
 	messages []Message,
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
@@ -599,6 +673,12 @@ func (c *Client) completeAnthropic(
 			payload["max_tokens"] = budget + 4096
 		}
 		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+	} else if thinkingEnabled && isAnthropicThinkingModel(modelID) {
+		const defBudget = 8192
+		if maxToks <= defBudget {
+			payload["max_tokens"] = defBudget + 4096
+		}
+		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": defBudget}
 	}
 	if sysPrompt != "" {
 		payload["system"] = []map[string]any{{
@@ -624,14 +704,32 @@ func (c *Client) completeAnthropic(
 	}
 
 	body, _ := json.Marshal(payload)
-	resp, err := c.doJSONWithRetry(ctx, baseURL+"/messages", body, map[string]string{
+	antHeaders := map[string]string{
 		"x-api-key":         apiKey,
 		"anthropic-version": "2023-06-01",
-	})
+	}
+	resp, err := c.doJSONWithRetry(ctx, baseURL+"/messages", body, antHeaders)
 	if err != nil {
 		return CompletionResult{}, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusBadRequest {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if strings.Contains(strings.ToLower(string(errBody)), "thinking") {
+			_ = resp.Body.Close()
+			delete(payload, "thinking")
+			payload["max_tokens"] = 8192
+			body, _ = json.Marshal(payload)
+			resp, err = c.doJSONWithRetry(ctx, baseURL+"/messages", body, antHeaders)
+			if err != nil {
+				return CompletionResult{}, err
+			}
+			defer resp.Body.Close()
+		} else {
+			return CompletionResult{}, formatProviderError("anthropic", resp.StatusCode, errBody)
+		}
+	}
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -691,6 +789,7 @@ func (c *Client) completeAnthropic(
 func (c *Client) completeGemini(
 	ctx context.Context,
 	baseURL, apiKey, modelID, variant string,
+	thinkingEnabled bool,
 	messages []Message,
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
@@ -775,7 +874,14 @@ func (c *Client) completeGemini(
 	if effort, budget := variantBudget(variant); effort == "none" {
 		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 0}}
 	} else if budget > 0 {
-		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": budget}}
+		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+			"thinkingBudget":  budget,
+			"includeThoughts": thinkingEnabled,
+		}}
+	} else if thinkingEnabled && isGeminiThinkingModel(modelID) {
+		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+			"includeThoughts": true,
+		}}
 	}
 	if len(sysParts) > 0 {
 		payload["systemInstruction"] = map[string]any{"parts": sysParts}
@@ -802,19 +908,36 @@ func (c *Client) completeGemini(
 	}
 
 	body, _ := json.Marshal(payload)
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s", baseURL, modelID, apiKey)
+	endpoint := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse&key=%s", baseURL, modelID, apiKey)
 	resp, err := c.doJSONWithRetry(ctx, endpoint, body, nil)
 	if err != nil {
 		return CompletionResult{}, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusBadRequest {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		errLower := strings.ToLower(string(errBody))
+		if strings.Contains(errLower, "thinking") || strings.Contains(errLower, "includethoughts") {
+			_ = resp.Body.Close()
+			delete(payload, "generationConfig")
+			body, _ = json.Marshal(payload)
+			resp, err = c.doJSONWithRetry(ctx, endpoint, body, nil)
+			if err != nil {
+				return CompletionResult{}, err
+			}
+			defer resp.Body.Close()
+		} else {
+			return CompletionResult{}, formatProviderError("gemini", resp.StatusCode, errBody)
+		}
+	}
+
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return CompletionResult{}, formatProviderError("gemini", resp.StatusCode, errBody)
 	}
 
-	var parsed struct {
+	type geminiChunk struct {
 		Candidates []struct {
 			FinishReason string `json:"finishReason"`
 			Content      struct {
@@ -834,13 +957,8 @@ func (c *Client) completeGemini(
 			CandidatesTokenCount int64 `json:"candidatesTokenCount"`
 		} `json:"usageMetadata"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return CompletionResult{}, err
-	}
-	res := CompletionResult{
-		InputTokens:  parsed.UsageMetadata.PromptTokenCount,
-		OutputTokens: parsed.UsageMetadata.CandidatesTokenCount,
-	}
+
+	var res CompletionResult
 	emit := func(kind, delta string) {
 		if delta == "" {
 			return
@@ -855,9 +973,20 @@ func (c *Client) completeGemini(
 		}
 	}
 	splitter := newThinkSplitter(emit)
-	if len(parsed.Candidates) > 0 {
-		res.FinishReason = strings.ToLower(parsed.Candidates[0].FinishReason)
-		for idx, p := range parsed.Candidates[0].Content.Parts {
+	consume := func(parsed geminiChunk) {
+		if parsed.UsageMetadata.PromptTokenCount > 0 {
+			res.InputTokens = parsed.UsageMetadata.PromptTokenCount
+		}
+		if parsed.UsageMetadata.CandidatesTokenCount > 0 {
+			res.OutputTokens = parsed.UsageMetadata.CandidatesTokenCount
+		}
+		if len(parsed.Candidates) == 0 {
+			return
+		}
+		if parsed.Candidates[0].FinishReason != "" {
+			res.FinishReason = strings.ToLower(parsed.Candidates[0].FinishReason)
+		}
+		for _, p := range parsed.Candidates[0].Content.Parts {
 			if p.Text != "" {
 				if p.Thought {
 					emit("reasoning", p.Text)
@@ -867,7 +996,7 @@ func (c *Client) completeGemini(
 			}
 			if p.FunctionCall != nil {
 				res.ToolCalls = append(res.ToolCalls, ToolCall{
-					ID:               fmt.Sprintf("call_%d", idx),
+					ID:               fmt.Sprintf("call_%d", len(res.ToolCalls)),
 					Name:             p.FunctionCall.Name,
 					Input:            p.FunctionCall.Args,
 					ThoughtSignature: p.ThoughtSignature,
@@ -875,7 +1004,40 @@ func (c *Client) completeGemini(
 			}
 		}
 	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			if data == "" || data == "[DONE]" {
+				continue
+			}
+			var chunk geminiChunk
+			if json.Unmarshal([]byte(data), &chunk) == nil {
+				consume(chunk)
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			splitter.Flush()
+			return res, err
+		}
+	} else {
+		var single geminiChunk
+		if err := json.NewDecoder(resp.Body).Decode(&single); err != nil {
+			return CompletionResult{}, err
+		}
+		consume(single)
+	}
 	splitter.Flush()
+	if res.FinishReason == "" {
+		res.FinishReason = "stop"
+	}
 	return res, nil
 }
 
@@ -1054,15 +1216,22 @@ func (ts *thinkSplitter) Push(chunk string) {
 	ts.buf += chunk
 	for len(ts.buf) > 0 {
 		if !ts.inThink {
-			idxThink := strings.Index(ts.buf, "<think>")
-			idxThought := strings.Index(ts.buf, "<thought>")
+			candidates := []struct {
+				open, close string
+			}{
+				{"<think>", "</think>"},
+				{"<thought>", "</thought>"},
+				{"<thinking>", "</thinking>"},
+			}
 			idx := -1
 			openLen := 0
 			closeTag := ""
-			if idxThink >= 0 && (idxThought < 0 || idxThink < idxThought) {
-				idx, openLen, closeTag = idxThink, len("<think>"), "</think>"
-			} else if idxThought >= 0 {
-				idx, openLen, closeTag = idxThought, len("<thought>"), "</thought>"
+			for _, cand := range candidates {
+				if pos := strings.Index(ts.buf, cand.open); pos >= 0 && (idx < 0 || pos < idx) {
+					idx = pos
+					openLen = len(cand.open)
+					closeTag = cand.close
+				}
 			}
 			if idx >= 0 {
 				if idx > 0 {
@@ -1074,7 +1243,7 @@ func (ts *thinkSplitter) Push(chunk string) {
 				continue
 			}
 			// Hold back a potential partial opening tag at the tail.
-			hold := partialTagTail(ts.buf, "<think>", "<thought>")
+			hold := partialTagTail(ts.buf, "<think>", "<thought>", "<thinking>")
 			if hold > 0 {
 				if len(ts.buf) > hold {
 					ts.emit("text", ts.buf[:len(ts.buf)-hold])
@@ -1149,6 +1318,8 @@ func parseOpenAINonSSE(raw []byte, res *CompletionResult, emit func(kind, delta 
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
 				Reasoning        string `json:"reasoning"`
+				Thinking         string `json:"thinking"`
+				Thought          string `json:"thought"`
 				ReasoningDetails []struct {
 					Text    string `json:"text"`
 					Summary string `json:"summary"`
@@ -1183,6 +1354,10 @@ func parseOpenAINonSSE(raw []byte, res *CompletionResult, emit func(kind, delta 
 		emit("reasoning", ch.Message.ReasoningContent)
 	} else if ch.Message.Reasoning != "" {
 		emit("reasoning", ch.Message.Reasoning)
+	} else if ch.Message.Thinking != "" {
+		emit("reasoning", ch.Message.Thinking)
+	} else if ch.Message.Thought != "" {
+		emit("reasoning", ch.Message.Thought)
 	} else {
 		for _, rd := range ch.Message.ReasoningDetails {
 			if rd.Text != "" {

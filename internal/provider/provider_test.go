@@ -185,8 +185,8 @@ func TestThinkingLevelPayloads(t *testing.T) {
 	}
 	gc, _ := gemBody["generationConfig"].(map[string]any)
 	tc, _ := gc["thinkingConfig"].(map[string]any)
-	if tc["thinkingBudget"] != float64(2048) {
-		t.Fatalf("expected Gemini thinkingBudget=2048, got %#v", gemBody)
+	if tc["thinkingBudget"] != float64(2048) || tc["includeThoughts"] != true {
+		t.Fatalf("expected Gemini thinkingBudget=2048 and includeThoughts=true, got %#v", gemBody)
 	}
 }
 
@@ -419,5 +419,110 @@ func TestGeminiThoughtSignatureCaptureAndReplay(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"thoughtSignature":"skip_thought_signature_validator"`) {
 		t.Fatalf("expected skip_thought_signature_validator for legacy tool call without signature, got %s", string(raw))
+	}
+}
+
+func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
+	c := NewClient()
+
+	// 1. Gemini SSE streaming thoughts + includeThoughts on default level for Gemini thinking model + 400 fallback for non-thinking model
+	var gemReq1, gemReq2 map[string]any
+	gemCalls := 0
+	gem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gemCalls++
+		b, _ := io.ReadAll(r.Body)
+		if !strings.Contains(r.URL.RawQuery, "alt=sse") {
+			t.Fatalf("expected Gemini streamGenerateContent?alt=sse, got %s", r.URL.String())
+		}
+		if gemCalls == 1 {
+			_ = json.Unmarshal(b, &gemReq1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"step 1 \",\"thought\":true}]}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"step 2\",\"thought\":true},{\"text\":\"final answer\"}]},\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}]}\n\n"))
+			return
+		}
+		if gemCalls == 2 {
+			_ = json.Unmarshal(b, &gemReq2)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Thinking is not enabled for this model."}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"fallback ok"}]}}]}`))
+	}))
+	defer gem.Close()
+
+	var streamedKinds []string
+	resG, err := c.Complete(context.Background(), "google", "gemini-4-hydrogen", map[string]any{
+		"thinking": true,
+		"provider": map[string]any{"google": map[string]any{"api": gem.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "hi"}}, nil, func(kind, delta string) {
+		streamedKinds = append(streamedKinds, kind+":"+delta)
+	})
+	if err != nil || resG.Reasoning != "step 1 step 2" || resG.Text != "final answer" || len(streamedKinds) != 3 {
+		t.Fatalf("expected live Gemini SSE thoughts & text, got res=%+v kinds=%v err=%v", resG, streamedKinds, err)
+	}
+	if tc := gemReq1["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any); tc["includeThoughts"] != true {
+		t.Fatalf("expected includeThoughts=true for default gemini-4-hydrogen, got %#v", gemReq1)
+	}
+
+	// Non-thinking Gemini model rejecting thinkingConfig retries cleanly without 400 failure
+	resG2, err := c.Complete(context.Background(), "google", "gemini-2.0-flash", map[string]any{
+		"variant":  "medium",
+		"thinking": true,
+		"provider": map[string]any{"google": map[string]any{"api": gem.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err != nil || resG2.Text != "fallback ok" || gemCalls != 3 {
+		t.Fatalf("expected automatic retry without thinkingConfig on 400, got calls=%d res=%+v err=%v", gemCalls, resG2, err)
+	}
+
+	// 2. OpenAI-compatible: <thinking> tag + delta.thinking + 400 include_reasoning fallback
+	oaiCalls := 0
+	oai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oaiCalls++
+		if oaiCalls == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unrecognized request argument supplied: include_reasoning"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"thinking\":\"alpha \"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"<thinking>beta</thinking>ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer oai.Close()
+	resO, err := c.Complete(context.Background(), "custom", "deepseek-r1", map[string]any{
+		"thinking": true,
+		"provider": map[string]any{"custom": map[string]any{"api": oai.URL, "wire": "openai", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err != nil || resO.Reasoning != "alpha beta" || resO.Text != "ok" || oaiCalls != 2 {
+		t.Fatalf("expected OpenAI 400 retry + thinking/tag extraction, got calls=%d res=%+v err=%v", oaiCalls, resO, err)
+	}
+
+	// 3. Anthropic: enables default thinking on claude-sonnet-4 and retries on 400 if unsupported
+	antCalls := 0
+	ant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		antCalls++
+		b, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(b, &body)
+		if antCalls == 1 {
+			if body["thinking"] == nil {
+				t.Fatalf("expected default thinking block sent for claude-sonnet-4")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"thinking is not supported on this proxy"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"done"}]}`))
+	}))
+	defer ant.Close()
+	resA, err := c.Complete(context.Background(), "anthropic", "claude-sonnet-4-5", map[string]any{
+		"thinking": true,
+		"provider": map[string]any{"anthropic": map[string]any{"api": ant.URL, "wire": "anthropic", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err != nil || resA.Reasoning != "plan" || resA.Text != "done" || antCalls != 2 {
+		t.Fatalf("expected Anthropic default thinking + 400 fallback, got calls=%d res=%+v err=%v", antCalls, resA, err)
 	}
 }

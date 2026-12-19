@@ -1698,6 +1698,13 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	if variant != "" && variant != "default" {
 		cfg["variant"] = variant
 	}
+	thinkingEnabled := true
+	if cliErr == nil {
+		if tv, ok := cliCfg["thinking"].(bool); ok {
+			thinkingEnabled = tv
+		}
+	}
+	cfg["thinking"] = thinkingEnabled
 	agentName := ses.Agent
 	if agentName == "" {
 		agentName = "build"
