@@ -363,6 +363,14 @@ func (m *tuiModel) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+func parseModelRef(ref string) *db.ModelRef {
+	p, id, ok := strings.Cut(strings.TrimSpace(ref), "/")
+	if !ok || p == "" || id == "" {
+		return nil
+	}
+	return &db.ModelRef{ProviderID: p, ID: id}
+}
+
 func (m *tuiModel) bootstrapCmd() tea.Cmd {
 	return func() tea.Msg {
 		var out loadedDataMsg
@@ -417,11 +425,15 @@ func (m *tuiModel) bootstrapCmd() tea.Cmd {
 			}
 		}
 		if out.Session.ID == "" {
-			if resp, err := m.opts.Endpoint.PostJSON("/api/session", map[string]any{
+			payload := map[string]any{
 				"id":       sid,
 				"agent":    m.agentName,
 				"location": db.LocationRef{Directory: m.dir},
-			}); err == nil {
+			}
+			if mr := parseModelRef(m.modelRef); mr != nil {
+				payload["model"] = mr
+			}
+			if resp, err := m.opts.Endpoint.PostJSON("/api/session", payload); err == nil {
 				_ = json.NewDecoder(resp.Body).Decode(&out.Session)
 				_ = resp.Body.Close()
 			}
@@ -479,11 +491,18 @@ func (m *tuiModel) waitEventCmd() tea.Cmd {
 
 func (m *tuiModel) sendPromptCmd(text string) tea.Cmd {
 	sid := m.sessionID
+	agent := m.agentName
+	modelRef := parseModelRef(m.modelRef)
 	return func() tea.Msg {
-		resp, err := m.opts.Endpoint.PostJSON("/api/session/"+url.PathEscape(sid)+"/prompt", map[string]any{
-			"id":   db.NewID("msg"),
-			"text": text,
-		})
+		payload := map[string]any{
+			"id":    db.NewID("msg"),
+			"text":  text,
+			"agent": agent,
+		}
+		if modelRef != nil {
+			payload["model"] = modelRef
+		}
+		resp, err := m.opts.Endpoint.PostJSON("/api/session/"+url.PathEscape(sid)+"/prompt", payload)
 		if err != nil {
 			return promptSubmittedMsg{Err: err}
 		}
@@ -553,10 +572,14 @@ func (m *tuiModel) newSessionCmd() tea.Cmd {
 		out.Models = m.models
 		out.Agents = m.agents
 		out.Branch = m.branch
-		if resp, err := m.opts.Endpoint.PostJSON("/api/session", map[string]any{
+		payload := map[string]any{
 			"agent":    m.agentName,
 			"location": db.LocationRef{Directory: m.dir},
-		}); err == nil {
+		}
+		if mr := parseModelRef(m.modelRef); mr != nil {
+			payload["model"] = mr
+		}
+		if resp, err := m.opts.Endpoint.PostJSON("/api/session", payload); err == nil {
 			_ = json.NewDecoder(resp.Body).Decode(&out.Session)
 			_ = resp.Body.Close()
 		}
@@ -627,6 +650,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if msg.Session.Model != nil && msg.Session.Model.ProviderID != "" {
 				m.modelRef = msg.Session.Model.ProviderID + "/" + msg.Session.Model.ID
+			} else if m.modelRef != "" && m.opts.Endpoint.URL != "" {
+				cmds = append(cmds, m.switchModelCmd(m.modelRef))
 			}
 			m.trackTab(msg.Session)
 		}

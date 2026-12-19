@@ -877,8 +877,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		case "prompt":
 			var body struct {
-				ID   string `json:"id"`
-				Text string `json:"text"`
+				ID    string       `json:"id"`
+				Text  string       `json:"text"`
+				Agent string       `json:"agent"`
+				Model *db.ModelRef `json:"model"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -892,6 +894,14 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			if err != nil || ses == nil {
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
 				return
+			}
+			if body.Model != nil && body.Model.ProviderID != "" && body.Model.ID != "" {
+				ses.Model = body.Model
+				_ = s.Opts.Store.UpdateSession(sid, nil, nil, nil, body.Model)
+			}
+			if body.Agent != "" && body.Agent != ses.Agent {
+				ses.Agent = body.Agent
+				_ = s.Opts.Store.UpdateSession(sid, nil, nil, &body.Agent, nil)
 			}
 			_ = s.Opts.Store.AppendMessage(db.SessionMessage{
 				ID:        msgID,
@@ -1048,6 +1058,11 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 	} else if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
 		parts := strings.SplitN(m, "/", 2)
 		providerID, modelID = parts[0], parts[1]
+	} else if cliCfg, _, err := config.LoadCLIConfig(s.Opts.Global); err == nil {
+		if m, ok := cliCfg["model"].(string); ok && strings.Contains(m, "/") {
+			parts := strings.SplitN(m, "/", 2)
+			providerID, modelID = parts[0], parts[1]
+		}
 	}
 	agentName := ses.Agent
 	if agentName == "" {
