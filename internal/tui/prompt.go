@@ -322,6 +322,18 @@ func (p *promptEditor) visibleHeight() int {
 	return n
 }
 
+func (p *promptEditor) scrollIndicators() (hasAbove, hasBelow bool) {
+	lines := p.wrapLines()
+	maxL := p.maxLines
+	if maxL < 1 {
+		maxL = 1
+	}
+	if len(lines) <= maxL {
+		return false, false
+	}
+	return p.scroll > 0, p.scroll+maxL < len(lines)
+}
+
 func (p *promptEditor) renderLines(pal Palette, accent lipgloss.Color) []string {
 	w := p.width
 	if w < 10 {
@@ -334,25 +346,22 @@ func (p *promptEditor) renderLines(pal Palette, accent lipgloss.Color) []string 
 
 	if len(p.runes) == 0 {
 		ph := p.placeholder
-		if runewidth.StringWidth(ph) > w-1 {
-			ph = runewidth.Truncate(ph, w-2, "…")
+		maxPh := w - 2
+		if maxPh < 1 {
+			maxPh = 1
+		}
+		if runewidth.StringWidth(ph) > maxPh {
+			ph = runewidth.Truncate(ph, maxPh, "…")
 		}
 		var b strings.Builder
 		if p.focused {
-			prs := []rune(ph)
-			if len(prs) > 0 {
-				b.WriteString(curStyle.Render(string(prs[0])))
-				rem := string(prs[1:])
-				b.WriteString(mutedStyle.Render(rem))
-				used := runewidth.StringWidth(ph)
-				if used < w {
-					b.WriteString(padStyle.Render(strings.Repeat(" ", w-used)))
-				}
-			} else {
-				b.WriteString(curStyle.Render(" "))
-				if w > 1 {
-					b.WriteString(padStyle.Render(strings.Repeat(" ", w-1)))
-				}
+			b.WriteString(curStyle.Render(" "))
+			if ph != "" {
+				b.WriteString(mutedStyle.Render(ph))
+			}
+			used := 1 + runewidth.StringWidth(ph)
+			if used < w {
+				b.WriteString(padStyle.Render(strings.Repeat(" ", w-used)))
 			}
 		} else {
 			b.WriteString(mutedStyle.Render(ph))

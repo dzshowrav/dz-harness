@@ -249,10 +249,10 @@ func renderShimmerText(text string, frame int, base, highlight lipgloss.Color, e
 	return sb.String()
 }
 
-// renderShimmerBorderLine returns a styled left border rune ('┃') with a traveling glow while busy.
-func renderShimmerBorderLine(row, totalRows, frame int, accent, dim lipgloss.Color, busy, enabled bool) string {
+// renderShimmerBorderGlyph returns a styled border glyph ('╻', '┃', '╹') with a continuous traveling glow while busy.
+func renderShimmerBorderGlyph(glyph string, row, totalRows, frame int, accent, dim lipgloss.Color, busy, enabled bool) string {
 	if !busy || !enabled {
-		return lipgloss.NewStyle().Foreground(accent).Render("┃")
+		return lipgloss.NewStyle().Foreground(accent).Render(glyph)
 	}
 	if totalRows < 1 {
 		totalRows = 1
@@ -260,7 +260,12 @@ func renderShimmerBorderLine(row, totalRows, frame int, accent, dim lipgloss.Col
 	phase := float64(frame)*0.35 + float64(row)*0.85
 	wave := 0.3 + 0.7*(0.5+0.5*math.Sin(phase))
 	col := mixColor(dim, accent, wave)
-	return lipgloss.NewStyle().Foreground(col).Render("┃")
+	return lipgloss.NewStyle().Foreground(col).Render(glyph)
+}
+
+// renderShimmerBorderLine returns a styled left border rune ('┃') with a traveling glow while busy.
+func renderShimmerBorderLine(row, totalRows, frame int, accent, dim lipgloss.Color, busy, enabled bool) string {
+	return renderShimmerBorderGlyph("┃", row, totalRows, frame, accent, dim, busy, enabled)
 }
 
 // renderAnimatedLogo adds a subtle pulsing orange shimmer to the home logo when animations are enabled.

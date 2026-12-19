@@ -177,3 +177,88 @@ func TestStreamingTabsModalsTimelineAndSettings(t *testing.T) {
 		t.Fatalf("expected Diff viewer overlay")
 	}
 }
+
+func TestPromptBoxFullAreaGeometryAndOverflow(t *testing.T) {
+	// 1. Narrow Termux phone (40x22) with very long model name must NEVER wrap metaRow or exceed frame height.
+	m := &tuiModel{
+		ctx:         context.Background(),
+		dir:         "/tmp/very-long-workspace-folder-name",
+		pal:         defaultPalette(),
+		themeName:   "opencode",
+		agentName:   "build",
+		modelRef:    "openrouter/google/gemini-2.5-pro-preview-ultra-long-model-name-012345",
+		branch:      "feature/long-branch-name",
+		sidebar:     true,
+		thinking:    true,
+		animations:  true,
+		showTPS:     true,
+		liveTPS:     88.2,
+		input:       newPromptEditor("Ask anything..."),
+		filterInput: textinput.New(),
+		spin:        spinner.New(),
+	}
+	m.Update(tea.WindowSizeMsg{Width: 40, Height: 22})
+	narrow := m.View()
+	if gotH := strings.Count(narrow, "\n") + 1; gotH != 22 {
+		t.Fatalf("expected exact 22 rows on narrow phone, got %d:\n%s", gotH, narrow)
+	}
+	pb := m.renderPromptBox(m.mainPaneWidth())
+	if !strings.Contains(pb, "╻▄") || !strings.Contains(pb, "╹▀") || !strings.Contains(pb, "›") {
+		t.Fatalf("expected top cap, bottom lip, and prompt glyph in promptBox:\n%s", pb)
+	}
+	for i, ln := range strings.Split(pb, "\n") {
+		if w := lipglossWidth(ln); w != m.mainPaneWidth() {
+			t.Fatalf("narrow promptBox row %d width=%d want=%d line=%q", i, w, m.mainPaneWidth(), ln)
+		}
+	}
+
+	// 2. Multi-line scroll indicators (▲ / ▼) when input exceeds maxLines.
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.input.SetValue("l1\nl2\nl3\nl4\nl5\nl6\nl7")
+	m.input.SetCursor(15) // line index 5 ("l6"), scrolls viewport so l1..l2 are above and l7 is below
+	pbScroll := m.renderPromptBox(m.mainPaneWidth())
+	if !strings.Contains(pbScroll, "▲") || !strings.Contains(pbScroll, "▼") {
+		t.Fatalf("expected ▲ and ▼ scroll indicators on overflowed prompt:\n%s", pbScroll)
+	}
+	for i, ln := range strings.Split(pbScroll, "\n") {
+		if w := lipglossWidth(ln); w != m.mainPaneWidth() {
+			t.Fatalf("scroll promptBox row %d width=%d want=%d", i, w, m.mainPaneWidth())
+		}
+	}
+
+	// 3. Wide desktop with sidebar (120x40): sidebar aligns full height alongside viewport + promptBox.
+	m.input.SetValue("")
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	wide := m.View()
+	lines := strings.Split(wide, "\n")
+	if len(lines) != 40 {
+		t.Fatalf("expected exact 40 rows on wide sidebar layout, got %d", len(lines))
+	}
+	// Row 38 (just above footer) should still contain the sidebar's bottom rounded corner '╯' aligned with promptBox lip '╹▀'.
+	if !strings.Contains(lines[38], "╹") || !strings.Contains(lines[38], "╯") {
+		t.Fatalf("expected promptBox bottom lip and sidebar bottom corner aligned on row 38; got %q", lines[38])
+	}
+}
+
+func lipglossWidth(s string) int {
+	return len([]rune(stripANSI(s)))
+}
+
+func stripANSI(s string) string {
+	var out []rune
+	inEsc := false
+	for _, r := range s {
+		if r == '\x1b' {
+			inEsc = true
+			continue
+		}
+		if inEsc {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				inEsc = false
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}

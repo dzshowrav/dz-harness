@@ -18,6 +18,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
@@ -2125,22 +2126,25 @@ func (m *tuiModel) renderTabBar(w int) string {
 	return lipgloss.NewStyle().Background(m.pal.BgPanel).Width(w).Render(line)
 }
 
+func (m *tuiModel) hasSidebar() bool {
+	return m.sidebar && !m.opts.Mini && m.width >= 104
+}
+
 func (m *tuiModel) mainPaneWidth() int {
 	if m.width <= 0 {
 		return 80
 	}
-	if m.sidebar && !m.opts.Mini && m.width >= 104 {
-		return m.width - 34
+	if m.hasSidebar() {
+		// 1 left margin + mainW + 1 gap + 32 sidebar (Width(30)+border) + 1 right margin = width
+		return m.width - 35
 	}
+	// 1 left margin + mainW + 1 right margin = width
 	return m.width - 2
 }
 
 func (m *tuiModel) promptBoxHeight() int {
-	topPad := 0
-	if m.height >= 28 {
-		topPad = 1
-	}
-	return topPad + m.input.visibleHeight() + 2 // +1 meta row, +1 bottom shadow lip
+	// 1 top half-block cap + input lines + 1 meta row + 1 bottom half-block lip
+	return 1 + m.input.visibleHeight() + 2
 }
 
 func (m *tuiModel) resizeLayout() {
@@ -2151,10 +2155,10 @@ func (m *tuiModel) resizeLayout() {
 	if mainW < 24 {
 		mainW = 24
 	}
-	// Reserve 2 cols left (bar+space) and 1 col right padding inside promptBox.
-	inW := mainW - 4
-	if inW < 16 {
-		inW = 16
+	// Reserve 1 bar + 3 left prefix (" › ") + 1 right pad/scroll-indicator inside promptBox.
+	inW := mainW - 5
+	if inW < 10 {
+		inW = 10
 	}
 	m.input.width = inW
 	if m.height < 24 {
@@ -2204,7 +2208,7 @@ func (m *tuiModel) refreshViewport() {
 	var blocks []string
 	m.entryLineOffsets = make([]int, len(m.entries))
 	curLine := 0
-	contentW := mainW - 4
+	contentW := mainW - 2
 	if contentW < 20 {
 		contentW = 20
 	}
@@ -2219,7 +2223,7 @@ func (m *tuiModel) refreshViewport() {
 		Background(m.pal.BgPanel).
 		Foreground(m.pal.Text).
 		Padding(0, 1).
-		Width(contentW)
+		Width(maxInt(20, mainW-1))
 
 	for i, e := range m.entries {
 		m.entryLineOffsets[i] = curLine
@@ -2251,7 +2255,7 @@ func (m *tuiModel) refreshViewport() {
 						Todos []map[string]any `json:"todos"`
 					}
 					if json.Unmarshal([]byte(t.Input), &parsed) == nil && len(parsed.Todos) > 0 {
-						parts = append(parts, renderTodoCard(parsed.Todos, contentW, m.pal))
+						parts = append(parts, renderTodoCard(parsed.Todos, mainW, m.pal))
 						continue
 					}
 				}
@@ -2288,7 +2292,7 @@ func (m *tuiModel) refreshViewport() {
 					BorderForeground(m.pal.Border).
 					Background(m.pal.BgPanel).
 					Padding(0, 1).
-					Width(contentW - 2).
+					Width(maxInt(20, mainW-2)).
 					Render(cardText)
 				parts = append(parts, card)
 			}
@@ -2313,7 +2317,7 @@ func (m *tuiModel) refreshViewport() {
 				Background(m.pal.BgPanel).
 				Foreground(m.pal.Error).
 				Padding(0, 1).
-				Width(contentW)
+				Width(maxInt(20, mainW-1))
 			block = errBox.Render("Error: " + e.Text)
 		}
 		blocks = append(blocks, block)
@@ -2414,13 +2418,17 @@ func (m *tuiModel) View() string {
 			vpView = acPopup
 		}
 	}
-	body := vpView
-	if m.sidebar && !m.opts.Mini && m.width >= 104 {
-		sb := m.renderSidebar(30, m.viewport.Height)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, body, " ", sb)
-	}
-
 	promptBox := m.renderPromptBox(mainW)
+	leftCol := lipgloss.JoinVertical(lipgloss.Left, vpView, promptBox)
+	var body string
+	if m.hasSidebar() {
+		sb := m.renderSidebar(30, m.viewport.Height+m.promptBoxHeight())
+		body = lipgloss.NewStyle().Background(m.pal.Bg).Padding(0, 1).Render(
+			lipgloss.JoinHorizontal(lipgloss.Top, leftCol, " ", sb),
+		)
+	} else {
+		body = lipgloss.NewStyle().Background(m.pal.Bg).Padding(0, 1).Render(leftCol)
+	}
 
 	footerText := "Tab agent  ! shell  / commands  @ mention  Ctrl+M model  Ctrl+S session  Ctrl+T theme"
 	var footer string
@@ -2431,14 +2439,14 @@ func (m *tuiModel) View() string {
 		footerLeft := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
 			truncateStr(footerText, totalW),
 		)
-		footer = lipgloss.NewStyle().Padding(0, 1).Render(footerLeft)
+		footer = lipgloss.NewStyle().Background(m.pal.Bg).Padding(0, 1).Render(footerLeft)
 	}
 
 	var screen string
 	if len(m.openTabs) >= 2 {
-		screen = lipgloss.JoinVertical(lipgloss.Left, m.renderTabBar(totalW+2), body, promptBox, footer)
+		screen = lipgloss.JoinVertical(lipgloss.Left, m.renderTabBar(totalW+2), body, footer)
 	} else {
-		screen = lipgloss.JoinVertical(lipgloss.Left, body, promptBox, footer)
+		screen = lipgloss.JoinVertical(lipgloss.Left, body, footer)
 	}
 
 	if m.overlay != overlayNone {
@@ -2472,13 +2480,17 @@ func (m *tuiModel) renderSidebar(w, h int) string {
 		sect("SERVER", truncateStr(m.opts.Endpoint.URL, w-4)),
 	}, "\n")
 
+	innerH := h - 2 // RoundedBorder adds 1 row top + 1 row bottom
+	if innerH < 4 {
+		innerH = 4
+	}
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(m.pal.Border).
 		Background(m.pal.BgPanel).
 		Padding(1, 1).
 		Width(w).
-		Height(h).
+		Height(innerH).
 		Render(content)
 }
 
@@ -2695,13 +2707,13 @@ func (m *tuiModel) applyTheme(name string) {
 	m.spin.Style = lipgloss.NewStyle().Foreground(m.pal.Primary)
 }
 
-// renderPromptBox renders the left-accented, seamless BgElement multi-line prompt frame.
+// renderPromptBox renders the full-width, left-accented, continuous-shimmer multi-line prompt area.
 func (m *tuiModel) renderPromptBox(mainW int) string {
 	if mainW < 24 {
 		mainW = 24
 	}
-	innerW := mainW - 1 // 1 col reserved for left accent bar '┃'
-	textW := innerW - 3 // 2 left pad spaces + 1 right pad space
+	innerW := mainW - 1 // 1 col reserved for left accent bar ('╻' / '┃' / '╹')
+	textW := innerW - 4 // 3 cols left prefix (" › " / " $ " / "   ") + 1 col right pad/scroll-indicator
 	if textW < 10 {
 		textW = 10
 	}
@@ -2709,85 +2721,151 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 
 	accent := m.agentColor()
 	pillLabel := strings.ToUpper(m.agentName)
+	promptGlyph := "›"
 	if m.shellMode {
 		accent = m.pal.Warning
 		pillLabel = "SHELL"
+		promptGlyph = "$"
 	}
 
 	inputLines := m.input.renderLines(m.pal, accent)
-	totalBorderRows := len(inputLines) + 1
-	if m.height >= 28 {
-		totalBorderRows++
-	}
+	hasAbove, hasBelow := m.input.scrollIndicators()
+	totalBorderRows := len(inputLines) + 3 // top cap + input lines + meta row + bottom lip
+	dimBar := mixColor(m.pal.BgPanel, accent, 0.35)
 	barIdx := 0
-	nextBar := func() string {
-		b := renderShimmerBorderLine(barIdx, totalBorderRows, m.animFrame, accent, mixColor(m.pal.BgPanel, accent, 0.35), m.busy, m.animations)
+	nextBar := func(glyph string) string {
+		b := renderShimmerBorderGlyph(glyph, barIdx, totalBorderRows, m.animFrame, accent, dimBar, m.busy, m.animations)
 		barIdx++
 		return b
 	}
 	padBg := lipgloss.NewStyle().Background(m.pal.BgElement)
+	capStyle := lipgloss.NewStyle().Foreground(m.pal.BgElement).Background(m.pal.Bg)
 
 	var rows []string
-	if m.height >= 28 {
-		rows = append(rows, nextBar()+padBg.Render(strings.Repeat(" ", innerW)))
-	}
-	for _, ln := range inputLines {
-		rows = append(rows, nextBar()+padBg.Render("  ")+ln+padBg.Render(" "))
+	// Subtle top half-block cap (always shown for crisp separation even on short Termux screens).
+	rows = append(rows, nextBar("╻")+capStyle.Render(strings.Repeat("▄", innerW)))
+
+	for i, ln := range inputLines {
+		prefix := padBg.Render("   ")
+		if i == 0 {
+			prefix = padBg.Render(" ") +
+				lipgloss.NewStyle().Foreground(accent).Background(m.pal.BgElement).Bold(true).Render(promptGlyph) +
+				padBg.Render(" ")
+		}
+		rightChar := padBg.Render(" ")
+		if i == 0 && hasAbove {
+			rightChar = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render("▲")
+		} else if i == len(inputLines)-1 && hasBelow {
+			rightChar = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render("▼")
+		}
+		rows = append(rows, nextBar("┃")+prefix+ln+rightChar)
 	}
 
-	// Build metadata row (Agent badge + Model + Provider + tags + optional right dir:branch) entirely on BgElement.
+	// Strictly non-wrapping metadata row (Agent pill + truncated Model + optional Provider/tags/TPS + dir:branch).
+	avail := innerW - 3 // 2 left spaces + 1 right space
+	if avail < 10 {
+		avail = 10
+	}
 	agPill := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(m.pal.Bg).
 		Background(accent).
 		Padding(0, 1).
 		Render(pillLabel)
+	pillW := lipgloss.Width(agPill)
 
 	modelID, provID := m.modelRef, ""
 	if p, id, ok := strings.Cut(m.modelRef, "/"); ok {
 		provID, modelID = p, id
 	}
-	metaLeft := agPill + padBg.Render("  ") +
-		lipgloss.NewStyle().Foreground(m.pal.Text).Background(m.pal.BgElement).Render(modelID)
-	if provID != "" && innerW >= 42 {
-		metaLeft += padBg.Render(" ") +
-			lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render(provID)
-	}
-	if m.thinking && innerW >= 54 {
-		metaLeft += padBg.Render("  ") +
-			lipgloss.NewStyle().Foreground(m.pal.Purple).Background(m.pal.BgElement).Render("• thinking")
-	}
-	if m.opts.Auto && innerW >= 54 {
-		metaLeft += padBg.Render("  ") +
-			lipgloss.NewStyle().Foreground(m.pal.Warning).Background(m.pal.BgElement).Render("• auto")
-	}
-	if m.showTPS && m.liveTPS > 0 && innerW >= 58 {
-		metaLeft += padBg.Render("  ") +
-			lipgloss.NewStyle().Foreground(m.pal.Success).Background(m.pal.BgElement).Render(fmt.Sprintf("%.1f t/s", m.liveTPS))
-	}
 
 	metaRight := ""
-	if innerW >= 62 {
+	rightW := 0
+	if innerW >= 60 {
 		dirInfo := filepath.Base(m.dir)
 		if m.branch != "" {
 			dirInfo += ":" + m.branch
 		}
-		dirInfo = truncateStr(dirInfo, maxInt(8, innerW/3))
-		if lipgloss.Width(metaLeft)+lipgloss.Width(dirInfo)+4 <= innerW-3 {
+		maxDir := maxInt(8, innerW/3)
+		if runewidth.StringWidth(dirInfo) > maxDir {
+			dirInfo = runewidth.Truncate(dirInfo, maxDir, "…")
+		}
+		if avail-(pillW+2+12) >= runewidth.StringWidth(dirInfo)+2 {
 			metaRight = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render(dirInfo)
+			rightW = lipgloss.Width(metaRight)
 		}
 	}
-	gap := (innerW - 3) - lipgloss.Width(metaLeft) - lipgloss.Width(metaRight)
+
+	availLeft := avail - rightW
+	if rightW > 0 {
+		availLeft -= 2 // min gap between left and right metadata
+	}
+	// Reserve room for pill + 1-space separator (pill already has Padding(0,1)); truncate modelID so row NEVER wraps.
+	modelBudget := availLeft - pillW - 1
+	if modelBudget < 0 {
+		modelBudget = 0
+	}
+
+	// Optional tags appended only if they fit alongside modelID.
+	type tagPart struct {
+		text  string
+		color lipgloss.Color
+	}
+	var candTags []tagPart
+	if provID != "" && innerW >= 42 {
+		candTags = append(candTags, tagPart{" " + provID, m.pal.TextMuted})
+	}
+	if m.thinking && innerW >= 54 {
+		candTags = append(candTags, tagPart{"  • thinking", m.pal.Purple})
+	}
+	if m.opts.Auto && innerW >= 54 {
+		candTags = append(candTags, tagPart{"  • auto", m.pal.Warning})
+	}
+	if m.showTPS && m.liveTPS > 0 && innerW >= 58 {
+		candTags = append(candTags, tagPart{fmt.Sprintf("  %.1f t/s", m.liveTPS), m.pal.Success})
+	}
+
+	rawModel := modelID
+	minModelKeep := minInt(runewidth.StringWidth(rawModel), 14)
+	usedTags := 0
+	var chosenTags []tagPart
+	for _, tg := range candTags {
+		tw := runewidth.StringWidth(tg.text)
+		if modelBudget-usedTags-tw >= minModelKeep {
+			chosenTags = append(chosenTags, tg)
+			usedTags += tw
+		}
+	}
+	maxModelW := modelBudget - usedTags
+	if maxModelW < 0 {
+		maxModelW = 0
+	}
+	if runewidth.StringWidth(rawModel) > maxModelW {
+		if maxModelW > 1 {
+			rawModel = runewidth.Truncate(rawModel, maxModelW, "…")
+		} else {
+			rawModel = ""
+		}
+	}
+
+	metaLeft := agPill
+	if rawModel != "" {
+		metaLeft += padBg.Render(" ") +
+			lipgloss.NewStyle().Foreground(m.pal.Text).Background(m.pal.BgElement).Render(rawModel)
+	}
+	for _, tg := range chosenTags {
+		metaLeft += lipgloss.NewStyle().Foreground(tg.color).Background(m.pal.BgElement).Render(tg.text)
+	}
+
+	gap := avail - lipgloss.Width(metaLeft) - rightW
 	if gap < 0 {
 		gap = 0
 	}
-	metaRow := nextBar() + padBg.Render("  ") + metaLeft + padBg.Render(strings.Repeat(" ", gap)) + metaRight + padBg.Render(" ")
+	metaRow := nextBar("┃") + padBg.Render("  ") + metaLeft + padBg.Render(strings.Repeat(" ", gap)) + metaRight + padBg.Render(" ")
 	rows = append(rows, metaRow)
 
-	// Subtle lower half-block lip matching Border(["left"]) + bottom shadow edge.
-	lip := lipgloss.NewStyle().Foreground(accent).Render("╹") +
-		lipgloss.NewStyle().Foreground(m.pal.BgElement).Render(strings.Repeat("▀", innerW))
-	rows = append(rows, lip)
+	// Continuous shimmer bottom half-block lip matching outer terminal Bg.
+	rows = append(rows, nextBar("╹")+capStyle.Render(strings.Repeat("▀", innerW)))
 	return strings.Join(rows, "\n")
 }
 
