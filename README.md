@@ -239,7 +239,7 @@ DZ HARNESS launches directly into a **headerless, full-viewport terminal workspa
 - **Persistent Preferences**: Selected `theme`, `model`, `thinking`, `mouse`, and `sidebar` settings save automatically to your user CLI config.
 
 > [!TIP]
-> **Termux Scrolling & Text Selection (`/mouse` or `Ctrl+L`)**: If touch/wheel scrolling in the conversation view or native long-press text selection isn't responding on your Termux setup, run **`/mouse`** (or press **`Ctrl+L`**) inside the TUI to toggle **Mouse Capture (`ON` / `OFF`)** live and persist it automatically:
+> **Termux Scrolling & Text Selection (`/mouse` or `Ctrl+L`)**: Mouse Capture is **ON by default** so conversation wheel scrolling works out of the box. Run **`/mouse`** (or press **`Ctrl+L`**) inside the TUI anytime to toggle **Mouse Capture (`ON` / `OFF`)** and persist your preference:
 > - **Mouse Capture `ON`** — intercepts mouse/trackpad scroll wheel events directly inside the conversation viewport.
 > - **Mouse Capture `OFF` (native drag copy)** — hands touch/drag back to Termux for native long-press text selection/copy and Termux gesture scrolling (`PgUp` / `PgDn` / `Ctrl+U` / `Alt+G` also scroll anytime).
 

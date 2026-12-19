@@ -413,14 +413,9 @@ func Run(ctx context.Context, opts Options) error {
 	m.resizeLayout()
 	m.refreshViewport()
 
-	var teaOpts []tea.ProgramOption
-	if !opts.Mini {
-		teaOpts = append(teaOpts, tea.WithAltScreen())
-		if mouseEnabled {
-			teaOpts = append(teaOpts, tea.WithMouseCellMotion())
-		}
-	} else {
-		teaOpts = append(teaOpts, tea.WithAltScreen())
+	teaOpts := []tea.ProgramOption{tea.WithAltScreen()}
+	if mouseEnabled {
+		teaOpts = append(teaOpts, tea.WithMouseCellMotion())
 	}
 
 	p := tea.NewProgram(m, teaOpts...)
@@ -448,6 +443,9 @@ func (m *tuiModel) Init() tea.Cmd {
 	}
 	if m.animations {
 		cmds = append(cmds, m.animTickCmd())
+	}
+	if m.mouseEnabled {
+		cmds = append(cmds, tea.EnableMouseCellMotion)
 	}
 	return tea.Batch(cmds...)
 }
