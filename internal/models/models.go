@@ -50,6 +50,9 @@ type rawModel struct {
 			Input struct {
 				Price float64 `json:"price"`
 			} `json:"input"`
+			Output struct {
+				Price float64 `json:"price"`
+			} `json:"output"`
 		} `json:"text"`
 	} `json:"cost"`
 }
@@ -58,6 +61,34 @@ var (
 	catalogOnce sync.Once
 	catalogData map[string]rawProvider
 )
+
+// EstimateCost calculates USD cost for input/output tokens using catalog per-1M pricing.
+func EstimateCost(providerID, modelID string, inputTokens, outputTokens int64) float64 {
+	if inputTokens <= 0 && outputTokens <= 0 {
+		return 0
+	}
+	cat := LoadCatalog()
+	prov, ok := cat[providerID]
+	if !ok {
+		return 0
+	}
+	m, ok := prov.Models[modelID]
+	if !ok {
+		for _, cand := range prov.Models {
+			if cand.ID == modelID {
+				m = cand
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		return 0
+	}
+	inPrice := m.Cost.Text.Input.Price
+	outPrice := m.Cost.Text.Output.Price
+	return (float64(inputTokens)*inPrice + float64(outputTokens)*outPrice) / 1_000_000.0
+}
 
 // LoadCatalog decodes the bundled models.dev snapshot, optionally overridden by OPENCODE_MODELS_PATH or OPENCODE_MODELS_URL.
 func LoadCatalog() map[string]rawProvider {

@@ -24,6 +24,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/models"
 	"github.com/dzshowrav/dz-harness/internal/paths"
+	"github.com/dzshowrav/dz-harness/internal/provider"
 	"github.com/dzshowrav/dz-harness/internal/runner"
 	"github.com/dzshowrav/dz-harness/internal/server"
 	"github.com/dzshowrav/dz-harness/internal/version"
@@ -205,6 +206,7 @@ type tuiModel struct {
 	openTabs          []db.SessionInfo
 	permPrompt        *permPromptState
 	questionItems     []questionItem
+	questionCallID    string
 	questionStep      int
 	questionAnswers   []string
 	questionCustom    bool
@@ -524,7 +526,7 @@ func (m *tuiModel) waitEventCmd() tea.Cmd {
 	}
 }
 
-func (m *tuiModel) sendPromptCmd(text string) tea.Cmd {
+func (m *tuiModel) sendPromptCmd(text string, images ...provider.ImagePart) tea.Cmd {
 	sid := m.sessionID
 	agent := m.agentName
 	modelRef := parseModelRef(m.modelRef)
@@ -541,6 +543,9 @@ func (m *tuiModel) sendPromptCmd(text string) tea.Cmd {
 		}
 		if modelRef != nil {
 			payload["model"] = modelRef
+		}
+		if len(images) > 0 {
+			payload["images"] = images
 		}
 		resp, err := m.opts.Endpoint.PostJSON("/api/session/"+url.PathEscape(sid)+"/prompt", payload)
 		if err != nil {
@@ -1070,27 +1075,45 @@ func (m *tuiModel) matchActionKey(k string, cmds *[]tea.Cmd) bool {
 }
 
 func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
+	m.input.AddHistory(text)
 	fullText := text
+	displayText := text
+	var imgs []provider.ImagePart
 	if len(m.attachments) > 0 {
 		var attBlocks []string
+		var previewBlocks []string
 		for _, p := range m.attachments {
+			if detectImageMIME(p) != "" {
+				imgPart, preview, err := loadImageAttachment(p)
+				if err != nil {
+					attBlocks = append(attBlocks, fmt.Sprintf("[Image: %s (error: %v)]", filepath.Base(p), err))
+					continue
+				}
+				imgs = append(imgs, *imgPart)
+				attBlocks = append(attBlocks, fmt.Sprintf("[Image Attachment: %s (%s)]", imgPart.Name, imgPart.Mime))
+				if preview != "" {
+					previewBlocks = append(previewBlocks, fmt.Sprintf("🖼 %s\n%s", imgPart.Name, preview))
+				}
+				continue
+			}
 			data, err := os.ReadFile(p)
 			if err != nil {
 				attBlocks = append(attBlocks, fmt.Sprintf("[Attached: %s (unreadable: %v)]", p, err))
 				continue
 			}
 			ext := strings.ToLower(filepath.Ext(p))
-			if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" {
-				attBlocks = append(attBlocks, fmt.Sprintf("[Image Attachment: %s (%d bytes)]", filepath.Base(p), len(data)))
-			} else {
-				snippet := string(data)
-				if len(snippet) > 12000 {
-					snippet = snippet[:12000] + "\n... (truncated)"
-				}
-				attBlocks = append(attBlocks, fmt.Sprintf("```%s\n// %s\n%s\n```", strings.TrimPrefix(ext, "."), filepath.Base(p), snippet))
+			snippet := string(data)
+			if len(snippet) > 12000 {
+				snippet = snippet[:12000] + "\n... (truncated)"
 			}
+			attBlocks = append(attBlocks, fmt.Sprintf("```%s\n// %s\n%s\n```", strings.TrimPrefix(ext, "."), filepath.Base(p), snippet))
 		}
-		fullText = strings.Join(attBlocks, "\n\n") + "\n\n" + text
+		if len(attBlocks) > 0 {
+			fullText = strings.Join(attBlocks, "\n\n") + "\n\n" + text
+		}
+		if len(previewBlocks) > 0 {
+			displayText = strings.Join(previewBlocks, "\n\n") + "\n" + text
+		}
 		m.attachments = nil
 		m.resizeLayout()
 	}
@@ -1100,11 +1123,11 @@ func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
 	m.liveTPS = 0
 	m.entries = append(m.entries, chatEntry{
 		Role:      "user",
-		Text:      text,
+		Text:      displayText,
 		Timestamp: time.Now(),
 	})
 	m.refreshViewport()
-	*cmds = append(*cmds, m.sendPromptCmd(fullText))
+	*cmds = append(*cmds, m.sendPromptCmd(fullText, imgs...))
 	if m.animations {
 		*cmds = append(*cmds, m.animTickCmd())
 	}
@@ -1228,6 +1251,7 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 		}
 	case "question.requested":
 		if rawQs, ok := evt.Data["questions"].([]any); ok && len(rawQs) > 0 {
+			m.questionCallID, _ = evt.Data["id"].(string)
 			m.questionItems = nil
 			for _, rq := range rawQs {
 				qm, ok := rq.(map[string]any)
@@ -1259,6 +1283,15 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 				}
 			}
 		}
+	case "session.updated":
+		if t, ok := evt.Data["title"].(string); ok && t != "" {
+			m.sesTitle = t
+			for i := range m.openTabs {
+				if m.openTabs[i].ID == m.sessionID {
+					m.openTabs[i].Title = t
+				}
+			}
+		}
 	case "session.step.ended":
 		if toks, ok := evt.Data["tokens"].(map[string]any); ok {
 			if in, ok := toks["input"].(float64); ok {
@@ -1267,6 +1300,9 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 			if out, ok := toks["output"].(float64); ok {
 				m.tokensOut += int64(out)
 			}
+		}
+		if c, ok := evt.Data["cost"].(float64); ok && c > 0 {
+			m.cost += c
 		}
 		if tps, ok := evt.Data["tps"].(float64); ok && tps > 0 {
 			m.liveTPS = tps
@@ -2382,11 +2418,17 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				return textinput.Blink
 			}
 			joined := strings.Join(m.questionAnswers, " | ")
+			callID := m.questionCallID
+			m.questionCallID = ""
 			m.questionItems = nil
 			m.questionAnswers = nil
 			m.questionStep = 0
-			m.input.SetValue(joined)
-			m.input.CursorEnd()
+			if m.opts.Endpoint.URL != "" && callID != "" {
+				*cmds = append(*cmds, m.replyQuestionCmd(callID, joined))
+			} else {
+				m.input.SetValue(joined)
+				m.input.CursorEnd()
+			}
 			*cmds = append(*cmds, m.setToast("Answered: "+truncateStr(joined, 26)))
 		case overlaySubagents:
 			if sel.Value != "" {

@@ -755,9 +755,49 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/lsp", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, lsp.ProbeServers())
 	})
+	mux.HandleFunc("/api/plugin/hook", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			return
+		}
+		dir := requestDirectory(r)
+		var body struct {
+			Event   string         `json:"event"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Event == "" {
+			body.Event = "ping"
+		}
+		results := plugin.RunHook(r.Context(), s.Opts.Global.Config, dir, body.Event, body.Payload)
+		writeJSON(w, http.StatusOK, map[string]any{"event": body.Event, "results": results})
+	})
 	mux.HandleFunc("/api/lsp/diagnostics", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
 		writeJSON(w, http.StatusOK, lsp.CollectDiagnostics(r.Context(), dir))
+	})
+	mux.HandleFunc("/api/lsp/symbols", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		file := r.URL.Query().Get("file")
+		if file == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file query param required"})
+			return
+		}
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(dir, file)
+		}
+		client, err := lsp.StartClient(r.Context(), dir, file)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": false, "error": err.Error(), "symbols": []any{}})
+			return
+		}
+		defer client.Close()
+		syms, err := client.DocumentSymbols(file)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": true, "error": err.Error(), "symbols": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "symbols": syms})
 	})
 	mux.HandleFunc("/api/fs/watch", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
@@ -788,15 +828,37 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, map[string]any{"migrated": true})
 	})
 	mux.HandleFunc("/api/experimental/usage/limits", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"limits": []any{}})
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		stats, _ := s.Opts.Store.ComputeSessionStats(0, 0, "", "summary")
+		limits := []map[string]any{}
+		if b, ok := cfg["budget"].(map[string]any); ok {
+			if maxUSD, ok := b["maxUSD"].(float64); ok && maxUSD > 0 {
+				limits = append(limits, map[string]any{
+					"kind":  "cost_usd",
+					"used":  stats.Cost,
+					"limit": maxUSD,
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tokens": stats.Tokens,
+			"cost":   stats.Cost,
+			"limits": limits,
+		})
 	})
 	mux.HandleFunc("/api/pty", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
+			out := make([]ptySession, 0)
+			livePTYMu.Lock()
+			for _, lp := range livePTYMap {
+				out = append(out, lp.snapshot())
+			}
+			livePTYMu.Unlock()
 			ptyMu.Lock()
-			out := make([]*ptySession, 0, len(ptyRegistry))
 			for _, ps := range ptyRegistry {
-				out = append(out, ps)
+				out = append(out, *ps)
 			}
 			ptyMu.Unlock()
 			writeJSON(w, http.StatusOK, out)
@@ -806,6 +868,8 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 				Command string   `json:"command"`
 				Args    []string `json:"args"`
 				Cwd     string   `json:"cwd"`
+				Cols    int      `json:"cols"`
+				Rows    int      `json:"rows"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			dir := body.Cwd
@@ -820,8 +884,21 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			if title == "" {
 				title = filepath.Base(cmdStr)
 			}
+			id := db.NewID("pty")
+			// Try real /dev/ptmx interactive PTY first (Linux/Android Termux).
+			if lp, err := startLivePTY(id, title, cmdStr, body.Args, dir, body.Cols, body.Rows); err == nil {
+				if body.Command != "" && len(body.Args) == 0 {
+					select {
+					case <-lp.doneCh:
+					case <-time.After(1500 * time.Millisecond):
+					}
+				}
+				writeJSON(w, http.StatusOK, lp.snapshot())
+				return
+			}
+			// Fallback to batch exec if /dev/ptmx unavailable.
 			ps := &ptySession{
-				ID:        db.NewID("pty"),
+				ID:        id,
 				Title:     title,
 				Command:   cmdStr,
 				Dir:       dir,
@@ -856,16 +933,52 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		rest := strings.TrimPrefix(r.URL.Path, "/api/pty/")
 		if strings.HasSuffix(rest, "/stream") {
 			id := strings.TrimSuffix(rest, "/stream")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Streaming unsupported"})
+				return
+			}
+			livePTYMu.Lock()
+			lp, isLive := livePTYMap[id]
+			livePTYMu.Unlock()
+			if isLive {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				snap := lp.snapshot()
+				b, _ := json.Marshal(map[string]any{"id": snap.ID, "output": snap.Output, "exitCode": snap.ExitCode, "status": snap.Status})
+				_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+				flusher.Flush()
+				ch := make(chan []byte, 32)
+				lp.mu.Lock()
+				lp.subs[ch] = struct{}{}
+				lp.mu.Unlock()
+				defer func() {
+					lp.mu.Lock()
+					delete(lp.subs, ch)
+					lp.mu.Unlock()
+				}()
+				for {
+					select {
+					case <-r.Context().Done():
+						return
+					case chunk := <-ch:
+						cb, _ := json.Marshal(map[string]any{"id": id, "chunk": string(chunk), "status": "running"})
+						_, _ = w.Write([]byte("data: " + string(cb) + "\n\n"))
+						flusher.Flush()
+					case <-lp.doneCh:
+						fin := lp.snapshot()
+						fb, _ := json.Marshal(map[string]any{"id": fin.ID, "exitCode": fin.ExitCode, "status": fin.Status})
+						_, _ = w.Write([]byte("data: " + string(fb) + "\n\n"))
+						flusher.Flush()
+						return
+					}
+				}
+			}
 			ptyMu.Lock()
 			ps, ok := ptyRegistry[id]
 			ptyMu.Unlock()
 			if !ok {
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": "PTY not found"})
-				return
-			}
-			flusher, ok := w.(http.Flusher)
-			if !ok {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Streaming unsupported"})
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -882,10 +995,65 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 				Rows int `json:"rows"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "cols": body.Cols, "rows": body.Rows})
+			livePTYMu.Lock()
+			lp, isLive := livePTYMap[id]
+			livePTYMu.Unlock()
+			if isLive {
+				if err := lp.resize(body.Cols, body.Rows); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "cols": body.Cols, "rows": body.Rows, "rawPty": isLive})
 			return
 		}
 		id := rest
+		livePTYMu.Lock()
+		lp, isLive := livePTYMap[id]
+		livePTYMu.Unlock()
+		if isLive {
+			switch r.Method {
+			case http.MethodGet:
+				writeJSON(w, http.StatusOK, lp.snapshot())
+			case http.MethodPost:
+				var body struct {
+					Input string `json:"input"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.Input != "" {
+					if lp.snapshot().Status == "running" {
+						data := body.Input
+						if !strings.HasSuffix(data, "\n") {
+							data += "\n"
+						}
+						_ = lp.writeInput(data)
+						time.Sleep(150 * time.Millisecond)
+					} else {
+						cmd := exec.Command("sh", "-c", body.Input)
+						cmd.Dir = lp.dir
+						out, err := cmd.CombinedOutput()
+						lp.mu.Lock()
+						lp.output = append(lp.output, out...)
+						if err != nil {
+							lp.exitCode = 1
+						} else {
+							lp.exitCode = 0
+						}
+						lp.mu.Unlock()
+					}
+				}
+				writeJSON(w, http.StatusOK, lp.snapshot())
+			case http.MethodDelete:
+				livePTYMu.Lock()
+				delete(livePTYMap, id)
+				livePTYMu.Unlock()
+				lp.closePTY()
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+			default:
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			}
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			ptyMu.Lock()
@@ -991,7 +1159,55 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, []string{"local"})
 	})
 	mux.HandleFunc("/api/experimental/push", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		const kvKey = "push_subscriptions"
+		loadSubs := func() []map[string]any {
+			raw, ok := s.Opts.Store.GetKV(kvKey)
+			if !ok || raw == "" {
+				return []map[string]any{}
+			}
+			var arr []map[string]any
+			if json.Unmarshal([]byte(raw), &arr) != nil {
+				return []map[string]any{}
+			}
+			return arr
+		}
+		saveSubs := func(arr []map[string]any) error {
+			b, _ := json.Marshal(arr)
+			return s.Opts.Store.SetKV(kvKey, string(b))
+		}
+		switch r.Method {
+		case http.MethodGet:
+			subs := loadSubs()
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": len(subs) > 0, "subscriptions": subs})
+		case http.MethodPost:
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if _, ok := body["id"]; !ok {
+				body["id"] = db.NewID("psh")
+			}
+			subs := append(loadSubs(), body)
+			if err := saveSubs(subs); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "subscription": body})
+		case http.MethodDelete:
+			id := r.URL.Query().Get("id")
+			subs := loadSubs()
+			kept := make([]map[string]any, 0, len(subs))
+			for _, sub := range subs {
+				if sid, _ := sub["id"].(string); id != "" && sid != id {
+					kept = append(kept, sub)
+				}
+			}
+			_ = saveSubs(kept)
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": len(kept) > 0, "subscriptions": kept})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
 	})
 
 	// Add machine POST support on /api/experimental/machine

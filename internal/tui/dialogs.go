@@ -140,6 +140,24 @@ func (m *tuiModel) replyPermissionCmd(reqID, decision string) tea.Cmd {
 	}
 }
 
+func (m *tuiModel) replyQuestionCmd(callID, answer string) tea.Cmd {
+	sid := m.sessionID
+	return func() tea.Msg {
+		if sid == "" {
+			return nil
+		}
+		resp, err := m.opts.Endpoint.PostJSON("/api/session/"+url.PathEscape(sid)+"/form", map[string]any{
+			"id":     callID,
+			"answer": answer,
+		})
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		return actionResultMsg{Toast: "Answer submitted"}
+	}
+}
+
 func (m *tuiModel) loadSubagentsCmd() tea.Cmd {
 	sid := m.sessionID
 	return func() tea.Msg {

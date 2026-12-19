@@ -195,3 +195,21 @@ func (s *Store) ListMachines() ([]MachineRecord, error) {
 	}
 	return out, rows.Err()
 }
+
+// GetKV reads a string value from the SQLite `kv` table.
+func (s *Store) GetKV(key string) (string, bool) {
+	var val string
+	if err := s.SQL.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&val); err != nil {
+		return "", false
+	}
+	return val, true
+}
+
+// SetKV writes or updates a string value in the SQLite `kv` table.
+func (s *Store) SetKV(key, value string) error {
+	now := time.Now().UnixMilli()
+	_, err := s.SQL.Exec(`INSERT INTO kv (key, value, time_created, time_updated) VALUES (?, ?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = excluded.time_updated`,
+		key, value, now, now)
+	return err
+}

@@ -1868,10 +1868,63 @@ func handlePair(ctx *ParsedContext) int {
 		if u := ctx.FlagString("url"); u != "" {
 			base = u
 		}
+		if ctx.FlagBool("remote") {
+			tunnelURL, tunnelCmd, tErr := startCloudflaredTunnel(ep.URL)
+			if tErr != nil {
+				fmt.Fprintln(os.Stderr, "Remote tunnel failed:", tErr)
+				fmt.Fprintln(os.Stderr, "Falling back to local link. Install cloudflared or pass --url.")
+			} else {
+				base = tunnelURL
+				fmt.Printf("\n  Cloudflare Tunnel active (PID %d): %s\n", tunnelCmd.Process.Pid, tunnelURL)
+			}
+		}
 		link := strings.TrimRight(base, "/") + "/auth/connect/" + pairing.Code
-		fmt.Printf("\n  Open a link to connect. Links work once and expire in %d minutes.\n\n  %s\n\n", pairing.ExpiresIn/60, link)
+		fmt.Printf("\n  Local:  %s/auth/connect/%s\n", strings.TrimRight(ep.URL, "/"), pairing.Code)
+		fmt.Printf("  Open a link to connect. Links work once and expire in %d minutes.\n\n  %s\n\n", pairing.ExpiresIn/60, link)
 		return 0
 	})
+}
+
+func startCloudflaredTunnel(localURL string) (string, *exec.Cmd, error) {
+	bin, err := exec.LookPath("cloudflared")
+	if err != nil {
+		return "", nil, fmt.Errorf("cloudflared not found in PATH")
+	}
+	cmd := exec.Command(bin, "tunnel", "--url", localURL)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", nil, err
+	}
+	urlCh := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var acc string
+		for {
+			n, rerr := stderr.Read(buf)
+			if n > 0 {
+				acc += string(buf[:n])
+				for _, tok := range strings.Fields(acc) {
+					if strings.HasPrefix(tok, "https://") && strings.Contains(tok, ".trycloudflare.com") {
+						urlCh <- strings.TrimRight(tok, "|,.)")
+						return
+					}
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case u := <-urlCh:
+		return u, cmd, nil
+	case <-time.After(15 * time.Second):
+		_ = cmd.Process.Kill()
+		return "", nil, fmt.Errorf("timed out waiting for trycloudflare.com URL")
+	}
 }
 
 func detectInstallMethod() (string, string) {

@@ -30,13 +30,21 @@ type ToolCall struct {
 	Raw   string         `json:"raw,omitempty"`
 }
 
+// ImagePart carries a base64-encoded image attachment for multimodal vision requests.
+type ImagePart struct {
+	Mime string `json:"mime"`
+	Data string `json:"data"`
+	Name string `json:"name,omitempty"`
+}
+
 // Message represents a turn in the LLM conversation.
 type Message struct {
-	Role       string     `json:"role"` // "system", "user", "assistant", "tool"
-	Content    string     `json:"content,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role       string      `json:"role"` // "system", "user", "assistant", "tool"
+	Content    string      `json:"content,omitempty"`
+	Images     []ImagePart `json:"images,omitempty"`
+	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
+	ToolCallID string      `json:"tool_call_id,omitempty"`
+	Name       string      `json:"name,omitempty"`
 }
 
 // CompletionResult holds the response from a model step.
@@ -229,6 +237,23 @@ func (c *Client) completeOpenAI(
 	oaiMsgs := make([]map[string]any, 0, len(messages))
 	for _, m := range messages {
 		entry := map[string]any{"role": m.Role, "content": m.Content}
+		if len(m.Images) > 0 && m.Role == "user" {
+			parts := make([]map[string]any, 0, len(m.Images)+1)
+			if m.Content != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+			}
+			for _, img := range m.Images {
+				mime := img.Mime
+				if mime == "" {
+					mime = "image/png"
+				}
+				parts = append(parts, map[string]any{
+					"type":      "image_url",
+					"image_url": map[string]any{"url": "data:" + mime + ";base64," + img.Data},
+				})
+			}
+			entry["content"] = parts
+		}
 		if m.Role == "tool" {
 			entry["tool_call_id"] = m.ToolCallID
 		}
@@ -469,6 +494,28 @@ func (c *Client) completeAnthropic(
 			antMsgs = append(antMsgs, map[string]any{"role": "assistant", "content": blocks})
 			continue
 		}
+		if len(m.Images) > 0 && role == "user" {
+			blocks := make([]map[string]any, 0, len(m.Images)+1)
+			for _, img := range m.Images {
+				mime := img.Mime
+				if mime == "" {
+					mime = "image/png"
+				}
+				blocks = append(blocks, map[string]any{
+					"type": "image",
+					"source": map[string]any{
+						"type":       "base64",
+						"media_type": mime,
+						"data":       img.Data,
+					},
+				})
+			}
+			if m.Content != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+			}
+			antMsgs = append(antMsgs, map[string]any{"role": role, "content": blocks})
+			continue
+		}
 		antMsgs = append(antMsgs, map[string]any{"role": role, "content": m.Content})
 	}
 
@@ -586,13 +633,54 @@ func (c *Client) completeGemini(
 			sysParts = append(sysParts, map[string]any{"text": m.Content})
 			continue
 		}
+		if m.Role == "tool" {
+			fnName := m.Name
+			if fnName == "" {
+				fnName = m.ToolCallID
+			}
+			contents = append(contents, map[string]any{
+				"role": "user",
+				"parts": []map[string]any{{
+					"functionResponse": map[string]any{
+						"name":     fnName,
+						"response": map[string]any{"result": m.Content},
+					},
+				}},
+			})
+			continue
+		}
 		role := "user"
 		if m.Role == "assistant" {
 			role = "model"
 		}
+		parts := []map[string]any{}
+		if m.Content != "" {
+			parts = append(parts, map[string]any{"text": m.Content})
+		}
+		for _, img := range m.Images {
+			mime := img.Mime
+			if mime == "" {
+				mime = "image/png"
+			}
+			parts = append(parts, map[string]any{
+				"inlineData": map[string]any{"mimeType": mime, "data": img.Data},
+			})
+		}
+		for _, tc := range m.ToolCalls {
+			args := tc.Input
+			if args == nil {
+				args = map[string]any{}
+			}
+			parts = append(parts, map[string]any{
+				"functionCall": map[string]any{"name": tc.Name, "args": args},
+			})
+		}
+		if len(parts) == 0 {
+			parts = append(parts, map[string]any{"text": ""})
+		}
 		contents = append(contents, map[string]any{
 			"role":  role,
-			"parts": []map[string]any{{"text": m.Content}},
+			"parts": parts,
 		})
 	}
 	payload := map[string]any{"contents": contents}

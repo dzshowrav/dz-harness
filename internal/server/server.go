@@ -84,6 +84,7 @@ type Server struct {
 	permMu       sync.Mutex
 	pendingPerms map[string]*pendingPermission
 	pendingForms map[string][]map[string]any
+	questionChs  map[string]chan string
 }
 
 // Start creates and starts listening on the HTTP v2 API server.
@@ -120,6 +121,7 @@ func Start(opts Options) (*Server, error) {
 		machines:     map[string]int64{},
 		pendingPerms: map[string]*pendingPermission{},
 		pendingForms: map[string][]map[string]any{},
+		questionChs:  map[string]chan string{},
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -915,11 +917,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		case "prompt":
 			var body struct {
-				ID    string       `json:"id"`
-				Text  string       `json:"text"`
-				Agent string       `json:"agent"`
-				Model *db.ModelRef `json:"model"`
-				Auto  *bool        `json:"auto"`
+				ID     string               `json:"id"`
+				Text   string               `json:"text"`
+				Agent  string               `json:"agent"`
+				Model  *db.ModelRef         `json:"model"`
+				Auto   *bool                `json:"auto"`
+				Images []provider.ImagePart `json:"images"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -942,6 +945,14 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				ses.Agent = body.Agent
 				_ = s.Opts.Store.UpdateSession(sid, nil, nil, &body.Agent, nil)
 			}
+			// Auto-generate a concise session title from the first user message when untitled.
+			if strings.TrimSpace(ses.Title) == "" || strings.HasPrefix(ses.Title, "New session") {
+				if autoTitle := deriveSessionTitle(body.Text); autoTitle != "" {
+					ses.Title = autoTitle
+					_ = s.Opts.Store.UpdateSession(sid, &autoTitle, nil, nil, nil)
+					s.publish(Event{Type: "session.updated", Location: &db.LocationRef{Directory: ses.Location.Directory}, Data: map[string]any{"sessionID": sid, "title": autoTitle}})
+				}
+			}
 			autoApprove := true
 			if body.Auto != nil {
 				autoApprove = *body.Auto
@@ -954,7 +965,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				Content:   []db.SessionPart{{Type: "text", Text: body.Text}},
 			})
 			created := time.Now().UnixMilli()
-			go s.runPromptLoopOpts(ses, msgID, body.Text, autoApprove)
+			go s.runPromptLoopOpts(ses, msgID, body.Text, autoApprove, body.Images)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"id":   msgID,
 				"time": map[string]any{"created": created},
@@ -1034,7 +1045,29 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			out, err := exec.Command("sh", "-c", body.Command).CombinedOutput()
 			writeJSON(w, http.StatusOK, map[string]any{"output": string(out), "error": err != nil})
 		case "compact", "context":
+			ses, err := s.Opts.Store.GetSession(sid)
+			if err != nil || ses == nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+				return
+			}
 			msgs, _ := s.Opts.Store.ListMessages(sid, false, 200)
+			if r.Method == http.MethodPost || sub == "compact" {
+				summary, usedLLM := s.compactSession(r.Context(), ses, msgs)
+				_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+					ID:        db.NewID("msg"),
+					SessionID: sid,
+					Type:      "compaction",
+					Text:      summary,
+					Content:   []db.SessionPart{{Type: "text", Text: summary}},
+				})
+				s.publish(Event{
+					Type:     "session.compacted",
+					Location: &db.LocationRef{Directory: ses.Location.Directory},
+					Data:     map[string]any{"sessionID": sid, "summary": summary, "messages": len(msgs), "llm": usedLLM},
+				})
+				writeJSON(w, http.StatusOK, map[string]any{"messages": len(msgs), "summary": summary, "llm": usedLLM})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"messages": len(msgs)})
 		case "permission":
 			s.permMu.Lock()
@@ -1048,12 +1081,36 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusOK, out)
 		case "form":
 			if r.Method == http.MethodPost {
-				var body map[string]any
+				var body struct {
+					ID     string `json:"id"`
+					Answer string `json:"answer"`
+				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				s.permMu.Lock()
 				s.pendingForms[sid] = nil
+				ch, ok := s.questionChs[sid+":"+body.ID]
+				if !ok {
+					// Fallback: resolve any pending question for this session
+					for k, c := range s.questionChs {
+						if strings.HasPrefix(k, sid+":") {
+							ch = c
+							delete(s.questionChs, k)
+							ok = true
+							break
+						}
+					}
+				} else {
+					delete(s.questionChs, sid+":"+body.ID)
+				}
 				s.permMu.Unlock()
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "answer": body})
+				if ok && ch != nil {
+					select {
+					case ch <- body.Answer:
+					default:
+					}
+				}
+				s.publish(Event{Type: "question.replied", Data: map[string]any{"sessionID": sid, "id": body.ID, "answer": body.Answer}})
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": body.ID, "answer": body.Answer})
 				return
 			}
 			s.permMu.Lock()
@@ -1171,11 +1228,136 @@ func (s *Server) requestToolPermission(ctx context.Context, ses *db.SessionInfo,
 	}
 }
 
-func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
-	s.runPromptLoopOpts(ses, promptID, userText, true)
+func deriveSessionTitle(text string) string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return ""
+	}
+	if nl := strings.IndexAny(s, "\r\n"); nl >= 0 {
+		s = strings.TrimSpace(s[:nl])
+	}
+	words := strings.Fields(s)
+	if len(words) > 7 {
+		words = words[:7]
+	}
+	title := strings.Join(words, " ")
+	if len(title) > 56 {
+		title = title[:53] + "..."
+	}
+	return title
 }
 
-func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText string, autoApprove bool) {
+func (s *Server) subscriberCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.subs)
+}
+
+func (s *Server) waitForQuestionAnswer(ctx context.Context, ses *db.SessionInfo, callID string, qs any) (string, bool) {
+	if s.subscriberCount() == 0 {
+		return "", false
+	}
+	key := ses.ID + ":" + callID
+	ch := make(chan string, 1)
+	s.permMu.Lock()
+	s.pendingForms[ses.ID] = []map[string]any{{"id": callID, "questions": qs}}
+	s.questionChs[key] = ch
+	s.permMu.Unlock()
+	s.publish(Event{
+		Type:     "question.requested",
+		Location: &db.LocationRef{Directory: ses.Location.Directory},
+		Data:     map[string]any{"sessionID": ses.ID, "id": callID, "questions": qs},
+	})
+	defer func() {
+		s.permMu.Lock()
+		delete(s.questionChs, key)
+		s.permMu.Unlock()
+	}()
+	select {
+	case ans := <-ch:
+		return ans, true
+	case <-ctx.Done():
+		return "", false
+	case <-time.After(2 * time.Minute):
+		return "", false
+	}
+}
+
+func (s *Server) compactSession(ctx context.Context, ses *db.SessionInfo, msgs []db.SessionMessage) (string, bool) {
+	var transcript strings.Builder
+	userCount, asstCount, toolCount := 0, 0, 0
+	var topics []string
+	for _, m := range msgs {
+		switch m.Type {
+		case "user":
+			userCount++
+			t := strings.TrimSpace(m.Text)
+			if t != "" {
+				if len(topics) < 6 {
+					topics = append(topics, deriveSessionTitle(t))
+				}
+				transcript.WriteString("User: " + t + "\n")
+			}
+		case "assistant":
+			asstCount++
+			if t := strings.TrimSpace(m.Text); t != "" {
+				if len(t) > 600 {
+					t = t[:600] + "..."
+				}
+				transcript.WriteString("Assistant: " + t + "\n")
+			}
+			for _, p := range m.Content {
+				if p.Type == "tool" {
+					toolCount++
+				}
+			}
+		case "compaction":
+			transcript.WriteString("Previous summary: " + m.Text + "\n")
+		}
+	}
+	if transcript.Len() > 0 && s.llm != nil {
+		cfg := s.configWithCredentials(ses.Location.Directory)
+		pid, mid := s.resolveSessionModel(ses, cfg)
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		res, err := s.llm.Complete(cctx, pid, mid, cfg, []provider.Message{
+			{Role: "system", Content: "Summarize this coding session concisely (bullet points: goals, files touched, decisions, next steps)."},
+			{Role: "user", Content: transcript.String()},
+		}, nil, nil)
+		cancel()
+		if err == nil && strings.TrimSpace(res.Text) != "" {
+			return strings.TrimSpace(res.Text), true
+		}
+	}
+	summary := fmt.Sprintf("Compacted %d user, %d assistant, %d tool turns.", userCount, asstCount, toolCount)
+	if len(topics) > 0 {
+		summary += " Topics: " + strings.Join(topics, " · ")
+	}
+	return summary, false
+}
+
+func (s *Server) resolveSessionModel(ses *db.SessionInfo, cfg map[string]any) (providerID, modelID string) {
+	providerID, modelID = "opencode", "big-pickle"
+	cliCfg, _, cliErr := config.LoadCLIConfig(s.Opts.Global)
+	if ses.Model != nil && ses.Model.ProviderID != "" {
+		providerID = ses.Model.ProviderID
+		modelID = ses.Model.ID
+	} else if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
+		parts := strings.SplitN(m, "/", 2)
+		providerID, modelID = parts[0], parts[1]
+	} else if cliErr == nil {
+		if m, ok := cliCfg["model"].(string); ok && strings.Contains(m, "/") {
+			parts := strings.SplitN(m, "/", 2)
+			providerID, modelID = parts[0], parts[1]
+		}
+	}
+	return providerID, modelID
+}
+
+func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
+	s.runPromptLoopOpts(ses, promptID, userText, true, nil)
+}
+
+func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText string, autoApprove bool, images []provider.ImagePart) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 	s.active[ses.ID] = cancel
@@ -1190,6 +1372,7 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	loc := &db.LocationRef{Directory: ses.Location.Directory}
 	s.publish(Event{Type: "session.inbox.delivered", Location: loc, Data: map[string]any{"sessionID": ses.ID, "inboxID": promptID}})
 	s.publish(Event{Type: "session.execution.started", Location: loc, Data: map[string]any{"sessionID": ses.ID}})
+	go plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "prompt.started", map[string]any{"sessionID": ses.ID, "text": userText})
 
 	cfg := s.configWithCredentials(ses.Location.Directory)
 	providerID, modelID := "opencode", "big-pickle"
@@ -1235,15 +1418,44 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 		}
 	}
 	history, _ := s.Opts.Store.ListMessages(ses.ID, false, 100)
-	for _, h := range history {
-		if h.Type == "user" {
+	// Start replay from the latest compaction boundary if one exists.
+	startIdx := 0
+	for i, h := range history {
+		if h.Type == "compaction" && strings.TrimSpace(h.Text) != "" {
+			startIdx = i
+		}
+	}
+	for i := startIdx; i < len(history); i++ {
+		h := history[i]
+		switch h.Type {
+		case "compaction":
+			msgs = append(msgs, provider.Message{Role: "system", Content: "Previous session summary:\n" + h.Text})
+		case "user":
 			msgs = append(msgs, provider.Message{Role: "user", Content: h.Text})
-		} else if h.Type == "assistant" && h.Text != "" {
-			msgs = append(msgs, provider.Message{Role: "assistant", Content: h.Text})
+		case "assistant":
+			var tcs []provider.ToolCall
+			var toolMsgs []provider.Message
+			for _, p := range h.Content {
+				if p.Type == "tool" && p.ID != "" && p.Name != "" {
+					inp, _ := p.State["input"].(map[string]any)
+					if inp == nil {
+						inp = map[string]any{}
+					}
+					tcs = append(tcs, provider.ToolCall{ID: p.ID, Name: p.Name, Input: inp})
+					outStr, _ := p.State["output"].(string)
+					toolMsgs = append(toolMsgs, provider.Message{Role: "tool", ToolCallID: p.ID, Name: p.Name, Content: outStr})
+				}
+			}
+			if h.Text != "" || len(tcs) > 0 {
+				msgs = append(msgs, provider.Message{Role: "assistant", Content: h.Text, ToolCalls: tcs})
+				msgs = append(msgs, toolMsgs...)
+			}
 		}
 	}
 	if len(msgs) == 0 || msgs[len(msgs)-1].Role != "user" {
-		msgs = append(msgs, provider.Message{Role: "user", Content: userText})
+		msgs = append(msgs, provider.Message{Role: "user", Content: userText, Images: images})
+	} else if len(images) > 0 {
+		msgs[len(msgs)-1].Images = images
 	}
 
 	toolSpecs := tools.Specs()
@@ -1362,6 +1574,10 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 		if res.Text != "" {
 			parts = append(parts, db.SessionPart{Type: "text", Text: res.Text})
 		}
+		// Append assistant turn ONCE before tool outputs (fixes HTTP 400 on multi-tool calls).
+		if len(res.ToolCalls) > 0 {
+			msgs = append(msgs, provider.Message{Role: "assistant", Content: res.Text, ToolCalls: res.ToolCalls})
+		}
 		for _, tc := range res.ToolCalls {
 			s.publish(Event{
 				Type:     "session.tool.called",
@@ -1386,7 +1602,9 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 				}
 			}
 			if toolErr == nil {
+				_ = plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "tool.before", map[string]any{"sessionID": ses.ID, "name": tc.Name, "input": tc.Input})
 				out, meta, toolErr = tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
+				go plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "tool.after", map[string]any{"sessionID": ses.ID, "name": tc.Name, "error": toolErr != nil})
 			}
 			if toolErr == nil && tc.Name == "todowrite" {
 				if todos, ok := meta["todos"]; ok {
@@ -1399,14 +1617,13 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 			}
 			if toolErr == nil && tc.Name == "question" {
 				if qs, ok := meta["questions"]; ok {
-					s.permMu.Lock()
-					s.pendingForms[ses.ID] = []map[string]any{{"id": tc.ID, "questions": qs}}
-					s.permMu.Unlock()
-					s.publish(Event{
-						Type:     "question.requested",
-						Location: loc,
-						Data:     map[string]any{"sessionID": ses.ID, "id": tc.ID, "questions": qs},
-					})
+					if ans, answered := s.waitForQuestionAnswer(ctx, ses, tc.ID, qs); answered {
+						out = "User answered: " + ans
+						if meta == nil {
+							meta = map[string]any{}
+						}
+						meta["answer"] = ans
+					}
 				}
 			}
 			if toolErr != nil {
@@ -1447,11 +1664,11 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 					"output": out,
 				},
 			})
-			msgs = append(msgs, provider.Message{Role: "assistant", Content: res.Text, ToolCalls: res.ToolCalls})
 			msgs = append(msgs, provider.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: out})
 		}
 
 		toks := &db.TokenUsage{Input: res.InputTokens, Output: res.OutputTokens}
+		stepCost := models.EstimateCost(providerID, modelID, res.InputTokens, res.OutputTokens)
 		_ = s.Opts.Store.AppendMessage(db.SessionMessage{
 			ID:        asstID,
 			SessionID: ses.ID,
@@ -1459,8 +1676,9 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 			Text:      res.Text,
 			Content:   parts,
 			Agent:     agentName,
-			Model:     &db.ModelRef{ProviderID: providerID, ID: modelID},
+			Model:     &db.ModelRef{ProviderID: providerID, ID: modelID, Variant: variant},
 			Finish:    res.FinishReason,
+			Cost:      stepCost,
 			Tokens:    toks,
 		})
 		s.publish(Event{
@@ -1470,7 +1688,7 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 				"sessionID":          ses.ID,
 				"assistantMessageID": asstID,
 				"finish":             res.FinishReason,
-				"cost":               0,
+				"cost":               stepCost,
 				"tokens":             toks,
 				"elapsedMs":          stepElapsedMs,
 				"tps":                stepTPS,

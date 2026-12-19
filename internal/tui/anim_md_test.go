@@ -1,7 +1,11 @@
 package tui
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 	"time"
@@ -357,6 +361,55 @@ func TestDynamicFooterDirAndContextTips(t *testing.T) {
 	}
 	if !strings.Contains(stripANSI(f40), "project:main") {
 		t.Fatalf("expected middle-truncated footer to preserve project:main; got %q", stripANSI(f40))
+	}
+}
+
+func TestPromptHistoryUndoAndImagePreview(t *testing.T) {
+	ed := newPromptEditor("Ask...")
+	ed.AddHistory("first prompt")
+	ed.AddHistory("second prompt")
+	ed.SetValue("draft")
+	ed.CursorEnd()
+
+	// Up recalls history, Down restores draft
+	ed.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if ed.Value() != "second prompt" {
+		t.Fatalf("expected second prompt, got %q", ed.Value())
+	}
+	ed.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if ed.Value() != "first prompt" {
+		t.Fatalf("expected first prompt, got %q", ed.Value())
+	}
+	ed.Update(tea.KeyMsg{Type: tea.KeyDown})
+	ed.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if ed.Value() != "draft" {
+		t.Fatalf("expected draft restored, got %q", ed.Value())
+	}
+
+	// Ctrl+Z undoes edits
+	ed.InsertRunes([]rune(" edited"))
+	if ed.Value() != "draft edited" {
+		t.Fatalf("expected 'draft edited', got %q", ed.Value())
+	}
+	ed.Update(tea.KeyMsg{Type: tea.KeyCtrlZ})
+	if ed.Value() != "draft" {
+		t.Fatalf("expected Ctrl+Z undo to restore 'draft', got %q", ed.Value())
+	}
+
+	// Half-block PNG image preview
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			img.Set(x, y, color.RGBA{R: 250, G: 103, B: 0, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	preview := renderImageHalfBlocks(buf.Bytes(), 16, 8)
+	if !strings.Contains(preview, "▀") {
+		t.Fatalf("expected half-block image thumbnail, got %q", preview)
 	}
 }
 

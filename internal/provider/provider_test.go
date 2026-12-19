@@ -188,3 +188,54 @@ func TestThinkingLevelPayloads(t *testing.T) {
 		t.Fatalf("expected Gemini thinkingBudget=2048, got %#v", gemBody)
 	}
 }
+
+func TestGeminiToolHistoryAndVisionPayloads(t *testing.T) {
+	c := NewClient()
+	img := ImagePart{Mime: "image/png", Data: "AAAA", Name: "pic.png"}
+
+	// 1. Gemini tool_calls + tool result + image inlineData
+	var gemBody map[string]any
+	gem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &gemBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}`))
+	}))
+	defer gem.Close()
+	_, err := c.Complete(context.Background(), "custom-gem", "gemini-2.5-flash", map[string]any{
+		"provider": map[string]any{"custom-gem": map[string]any{"api": gem.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{
+		{Role: "user", Content: "check", Images: []ImagePart{img}},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Name: "read", Input: map[string]any{"filePath": "a.go"}}}},
+		{Role: "tool", ToolCallID: "c1", Name: "read", Content: "package main"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(gemBody)
+	for _, want := range []string{"inlineData", "functionCall", "functionResponse", "package main"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("expected Gemini payload to contain %q; got %s", want, string(raw))
+		}
+	}
+
+	// 2. OpenAI vision image_url payload
+	var oaiBody map[string]any
+	oai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &oaiBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"seen\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer oai.Close()
+	_, err = c.Complete(context.Background(), "custom-oai", "gpt-4o", map[string]any{
+		"provider": map[string]any{"custom-oai": map[string]any{"api": oai.URL, "wire": "openai", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "describe", Images: []ImagePart{img}}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oraw, _ := json.Marshal(oaiBody)
+	if !strings.Contains(string(oraw), "data:image/png;base64,AAAA") {
+		t.Fatalf("expected OpenAI multimodal image_url payload, got %s", string(oraw))
+	}
+}

@@ -334,4 +334,68 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("/api/plugin/gui failed: %d", resp.StatusCode)
 	}
+
+	// 9. Usage limits, push CRUD, real compaction, auto-title, raw PTY, LSP symbols, plugin hook
+	resp, raw = doReq(http.MethodGet, "/api/experimental/usage/limits?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"tokens"`) || !strings.Contains(string(raw), `"cost"`) {
+		t.Fatalf("usage limits failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodPost, "/api/experimental/push", map[string]any{"endpoint": "https://push.local/sub1"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"enabled":true`) {
+		t.Fatalf("push subscribe failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var pushResp struct {
+		Subscription struct {
+			ID string `json:"id"`
+		} `json:"subscription"`
+	}
+	_ = json.Unmarshal(raw, &pushResp)
+	resp, _ = doReq(http.MethodDelete, "/api/experimental/push?id="+pushResp.Subscription.ID, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("push unsubscribe failed: %d", resp.StatusCode)
+	}
+
+	// Auto-title on untitled session + real compaction summary
+	resp, raw = doReq(http.MethodPost, "/api/session", map[string]any{"location": map[string]any{"directory": work}})
+	var utSes db.SessionInfo
+	_ = json.Unmarshal(raw, &utSes)
+	resp, _ = doReq(http.MethodPost, "/api/session/"+utSes.ID+"/prompt", map[string]any{"text": "Build authentication middleware in Go"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("untitled prompt failed: %d", resp.StatusCode)
+	}
+	resp, raw = doReq(http.MethodGet, "/api/session/"+utSes.ID, nil)
+	if !strings.Contains(string(raw), "Build authentication middleware") {
+		t.Fatalf("expected auto-generated session title; got %s", string(raw))
+	}
+	resp, raw = doReq(http.MethodPost, "/api/session/"+utSes.ID+"/compact", map[string]any{})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"summary"`) {
+		t.Fatalf("real compact failed: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// Raw /dev/ptmx PTY test + resize + cleanup
+	resp, raw = doReq(http.MethodPost, "/api/pty?directory="+url.QueryEscape(work), map[string]any{
+		"title": "raw-echo", "command": "echo dz-raw-ptmx", "cols": 80, "rows": 24,
+	})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "dz-raw-ptmx") {
+		t.Fatalf("raw PTY failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var rawPS struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &rawPS)
+	resp, raw = doReq(http.MethodPost, "/api/pty/"+rawPS.ID+"/resize", map[string]any{"cols": 100, "rows": 30})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"cols":100`) {
+		t.Fatalf("PTY resize failed: %d %s", resp.StatusCode, string(raw))
+	}
+	_, _ = doReq(http.MethodDelete, "/api/pty/"+rawPS.ID, nil)
+
+	// Plugin hook & LSP symbols endpoints
+	resp, raw = doReq(http.MethodPost, "/api/plugin/hook?directory="+url.QueryEscape(work), map[string]any{"event": "ping"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"event":"ping"`) {
+		t.Fatalf("plugin hook endpoint failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/lsp/symbols?file=README.md&directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"symbols"`) {
+		t.Fatalf("lsp symbols endpoint failed: %d %s", resp.StatusCode, string(raw))
+	}
 }

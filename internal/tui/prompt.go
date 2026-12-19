@@ -9,7 +9,12 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
-// promptEditor is a pure-Go multi-line word-wrapping input tailored to Termux & OpenCode's prompt box.
+type promptSnapshot struct {
+	runes  []rune
+	cursor int
+}
+
+// promptEditor is a pure-Go multi-line word-wrapping input tailored to Termux & DZ HARNESS's prompt box.
 // Unlike bubbles/textinput, it never misinterprets multi-rune commits (e.g. Android Gboard "right") as keybinds.
 type promptEditor struct {
 	runes       []rune
@@ -19,6 +24,11 @@ type promptEditor struct {
 	scroll      int
 	placeholder string
 	focused     bool
+
+	undoStack  []promptSnapshot
+	history    []string
+	historyIdx int    // -1 when editing live draft
+	draft      string // saved draft while browsing history
 }
 
 func newPromptEditor(placeholder string) promptEditor {
@@ -27,7 +37,79 @@ func newPromptEditor(placeholder string) promptEditor {
 		maxLines:    6,
 		placeholder: placeholder,
 		focused:     true,
+		historyIdx:  -1,
 	}
+}
+
+func (p *promptEditor) pushUndo() {
+	cp := make([]rune, len(p.runes))
+	copy(cp, p.runes)
+	if len(p.undoStack) >= 64 {
+		p.undoStack = p.undoStack[1:]
+	}
+	p.undoStack = append(p.undoStack, promptSnapshot{runes: cp, cursor: p.cursor})
+}
+
+func (p *promptEditor) Undo() bool {
+	if len(p.undoStack) == 0 {
+		return false
+	}
+	last := p.undoStack[len(p.undoStack)-1]
+	p.undoStack = p.undoStack[:len(p.undoStack)-1]
+	p.runes = last.runes
+	p.cursor = last.cursor
+	if p.cursor > len(p.runes) {
+		p.cursor = len(p.runes)
+	}
+	return true
+}
+
+func (p *promptEditor) AddHistory(entry string) {
+	e := strings.TrimSpace(entry)
+	if e == "" {
+		return
+	}
+	if len(p.history) == 0 || p.history[len(p.history)-1] != e {
+		if len(p.history) >= 100 {
+			p.history = p.history[1:]
+		}
+		p.history = append(p.history, e)
+	}
+	p.historyIdx = -1
+	p.draft = ""
+}
+
+func (p *promptEditor) HistoryPrev() bool {
+	if len(p.history) == 0 {
+		return false
+	}
+	if p.historyIdx == -1 {
+		p.draft = string(p.runes)
+		p.historyIdx = len(p.history) - 1
+	} else if p.historyIdx > 0 {
+		p.historyIdx--
+	} else {
+		return false
+	}
+	p.runes = []rune(p.history[p.historyIdx])
+	p.cursor = len(p.runes)
+	return true
+}
+
+func (p *promptEditor) HistoryNext() bool {
+	if p.historyIdx == -1 {
+		return false
+	}
+	if p.historyIdx < len(p.history)-1 {
+		p.historyIdx++
+		p.runes = []rune(p.history[p.historyIdx])
+	} else {
+		p.historyIdx = -1
+		p.runes = []rune(p.draft)
+		p.draft = ""
+	}
+	p.cursor = len(p.runes)
+	return true
 }
 
 func (p *promptEditor) Value() string {
@@ -95,6 +177,7 @@ func (p *promptEditor) InsertRunes(rs []rune) {
 	if len(clean) == 0 {
 		return
 	}
+	p.pushUndo()
 	next := make([]rune, 0, len(p.runes)+len(clean))
 	next = append(next, p.runes[:p.cursor]...)
 	next = append(next, clean...)
@@ -120,8 +203,11 @@ func (p *promptEditor) Update(msg tea.KeyMsg) bool {
 			return true
 		}
 		return false
+	case tea.KeyCtrlZ:
+		return p.Undo()
 	case tea.KeyBackspace, tea.KeyCtrlH:
 		if p.cursor > 0 {
+			p.pushUndo()
 			p.runes = append(p.runes[:p.cursor-1], p.runes[p.cursor:]...)
 			p.cursor--
 			return true
@@ -129,6 +215,7 @@ func (p *promptEditor) Update(msg tea.KeyMsg) bool {
 		return false
 	case tea.KeyDelete, tea.KeyCtrlD:
 		if p.cursor < len(p.runes) {
+			p.pushUndo()
 			p.runes = append(p.runes[:p.cursor], p.runes[p.cursor+1:]...)
 			return true
 		}
@@ -157,6 +244,7 @@ func (p *promptEditor) Update(msg tea.KeyMsg) bool {
 		if p.cursor == 0 {
 			return false
 		}
+		p.pushUndo()
 		end := p.cursor
 		for p.cursor > 0 && unicode.IsSpace(p.runes[p.cursor-1]) {
 			p.cursor--
@@ -170,6 +258,7 @@ func (p *promptEditor) Update(msg tea.KeyMsg) bool {
 		if p.cursor == 0 {
 			return false
 		}
+		p.pushUndo()
 		start := p.cursor
 		for start > 0 && p.runes[start-1] != '\n' {
 			start--
@@ -181,6 +270,7 @@ func (p *promptEditor) Update(msg tea.KeyMsg) bool {
 		p.cursor = start
 		return true
 	case tea.KeyCtrlK:
+		p.pushUndo()
 		end := p.cursor
 		for end < len(p.runes) && p.runes[end] != '\n' {
 			end++
@@ -191,9 +281,19 @@ func (p *promptEditor) Update(msg tea.KeyMsg) bool {
 		p.runes = append(p.runes[:p.cursor], p.runes[end:]...)
 		return true
 	case tea.KeyUp:
+		lines := p.wrapLines()
+		li, _ := p.cursorLineCol(lines)
+		if li == 0 && p.HistoryPrev() {
+			return true
+		}
 		p.moveVertical(-1)
 		return false
 	case tea.KeyDown:
+		lines := p.wrapLines()
+		li, _ := p.cursorLineCol(lines)
+		if li == len(lines)-1 && p.HistoryNext() {
+			return true
+		}
 		p.moveVertical(1)
 		return false
 	}
