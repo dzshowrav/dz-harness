@@ -320,6 +320,60 @@ func renderAnimatedLogo(pal Palette, mini bool, frame int, enabled bool) string 
 	return strings.Join(rows, "\n")
 }
 
+// easeOutCubic provides a smooth spring-like deceleration curve for UI transitions.
+func easeOutCubic(t float64) float64 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	inv := 1 - t
+	return 1 - inv*inv*inv
+}
+
+// renderThinkingCard draws a styled left-accented reasoning card with live shimmer while streaming.
+func renderThinkingCard(reasoning string, frame, width int, pal Palette, busy, collapsed, animEnabled bool) string {
+	clean := strings.TrimSpace(reasoning)
+	if clean == "" {
+		return ""
+	}
+	if width < 20 {
+		width = 20
+	}
+	hdrText := "◇ Thinking"
+	if busy {
+		hdrText = renderShimmerText("◇ Thinking…", frame, pal.Purple, lipgloss.Color("#ffffff"), animEnabled)
+	} else {
+		hdrText = lipgloss.NewStyle().Foreground(pal.Purple).Bold(true).Render(hdrText)
+	}
+	lines := strings.Split(clean, "\n")
+	hint := lipgloss.NewStyle().Foreground(pal.TextMuted).Render(fmt.Sprintf("  (%d lines · Ctrl+R)", len(lines)))
+	body := ""
+	if collapsed {
+		preview := strings.ReplaceAll(clean, "\n", " ")
+		body = lipgloss.NewStyle().Foreground(pal.TextMuted).Italic(true).Render(truncateStr(preview, maxInt(12, width-6)))
+	} else {
+		body = lipgloss.NewStyle().Foreground(pal.TextMuted).Italic(true).Width(maxInt(12, width-4)).Render(clean)
+	}
+	barCol := pal.Purple
+	if busy && animEnabled {
+		wave := 0.4 + 0.6*(0.5+0.5*math.Sin(float64(frame)*0.3))
+		barCol = mixColor(pal.BgPanel, pal.Purple, wave)
+	}
+	return lipgloss.NewStyle().
+		BorderStyle(lipgloss.ThickBorder()).
+		BorderLeft(true).
+		BorderTop(false).
+		BorderBottom(false).
+		BorderRight(false).
+		BorderForeground(barCol).
+		Background(pal.BgPanel).
+		Padding(0, 1).
+		Width(maxInt(18, width-1)).
+		Render(hdrText + hint + "\n" + body)
+}
+
 // renderToastProgress renders the footer toast banner with an animated shrinking progress bar.
 func renderToastProgress(msg string, remainingFrac float64, width int, pal Palette) string {
 	if width < 16 {
@@ -336,7 +390,7 @@ func renderToastProgress(msg string, remainingFrac float64, width int, pal Palet
 	if width < 36 {
 		barW = 4
 	}
-	filled := int(math.Round(float64(barW) * remainingFrac))
+	filled := int(math.Round(float64(barW) * easeOutCubic(remainingFrac)))
 	if filled < 0 {
 		filled = 0
 	}

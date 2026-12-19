@@ -84,6 +84,39 @@ func paletteForTheme(name string) Palette {
 	if pal.TextMuted == "#444444" || pal.TextMuted == pal.Bg {
 		pal.TextMuted = lipgloss.Color("#888888")
 	}
+	return ensurePaletteContrast(pal)
+}
+
+// ensurePaletteContrast lifts near-invisible dark surfaces (such as ayu's #0f131a on #07090e)
+// so prompt boxes, caps, and cards remain clearly separated on OLED Termux screens.
+func ensurePaletteContrast(pal Palette) Palette {
+	dist := func(a, b lipgloss.Color) int {
+		ar, ag, ab, ok1 := parseHexRGB(a)
+		br, bg, bb, ok2 := parseHexRGB(b)
+		if !ok1 || !ok2 {
+			return 255
+		}
+		dr, dg, db := ar-br, ag-bg, ab-bb
+		if dr < 0 {
+			dr = -dr
+		}
+		if dg < 0 {
+			dg = -dg
+		}
+		if db < 0 {
+			db = -db
+		}
+		return dr + dg + db
+	}
+	if dist(pal.BgPanel, pal.Bg) < 28 {
+		pal.BgPanel = mixColor(pal.Bg, pal.Text, 0.055)
+	}
+	if dist(pal.BgElement, pal.Bg) < 42 {
+		pal.BgElement = mixColor(pal.Bg, pal.Text, 0.095)
+	}
+	if dist(pal.Border, pal.Bg) < 45 {
+		pal.Border = mixColor(pal.Bg, pal.Text, 0.16)
+	}
 	return pal
 }
 

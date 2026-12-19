@@ -287,4 +287,51 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"providerID":"openrouter"`) || !strings.Contains(string(raw), `"id":"recursive/flint-v1.1:free"`) || !strings.Contains(string(raw), `"agent":"plan"`) {
 		t.Fatalf("expected prompt model & agent synced on session; got: %s", string(raw))
 	}
+
+	// 8. Rich offline Web UI tabs + LSP + Jobs + Inbox + Forms + References + PTY resize/stream + parentID filter
+	resp, raw = doReq(http.MethodGet, "/", nil)
+	whtml := string(raw)
+	for _, tab := range []string{"Chat", "Diff", "Files", "Todos", "Providers", "upgrade-insecure-requests"} {
+		if !strings.Contains(whtml, tab) {
+			t.Fatalf("expected rich Web UI to contain %q", tab)
+		}
+	}
+	for _, cdn := range []string{"cdnjs", "jsdelivr", "unpkg", "fonts.googleapis.com", "cdn.tailwindcss.com"} {
+		if strings.Contains(whtml, cdn) {
+			t.Fatalf("Web UI must stay 100%% offline, found %s", cdn)
+		}
+	}
+
+	resp, raw = doReq(http.MethodGet, "/api/lsp", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "gopls") {
+		t.Fatalf("/api/lsp failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, _ = doReq(http.MethodGet, "/api/lsp/diagnostics?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("/api/lsp/diagnostics failed: %d", resp.StatusCode)
+	}
+	resp, raw = doReq(http.MethodPost, "/api/experimental/job", map[string]any{"sessionID": ses.ID, "title": "Build Job"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Build Job") {
+		t.Fatalf("job create failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodPost, "/api/session/"+ses.ID+"/inbox", map[string]any{"type": "prompt", "payload": "queued msg"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "queued msg") {
+		t.Fatalf("inbox enqueue failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/session/"+ses.ID+"/inbox", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "queued msg") {
+		t.Fatalf("inbox list failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/reference?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "README.md") {
+		t.Fatalf("/api/reference failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, _ = doReq(http.MethodGet, "/api/mcp/resource?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("/api/mcp/resource failed: %d", resp.StatusCode)
+	}
+	resp, _ = doReq(http.MethodGet, "/api/plugin/gui?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("/api/plugin/gui failed: %d", resp.StatusCode)
+	}
 }

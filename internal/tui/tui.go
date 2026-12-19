@@ -63,6 +63,8 @@ const (
 	overlayDiff
 	overlayPermission
 	overlayQuestion
+	overlaySubagents
+	overlayKeybinds
 )
 
 type animTickMsg struct{}
@@ -199,10 +201,20 @@ type tuiModel struct {
 	findQuery        string
 	diffText         string
 	diffScroll       int
-	openTabs         []db.SessionInfo
-	permPrompt       *permPromptState
-	questionItems    []questionItem
-	activeTodos      []map[string]any
+	openTabs          []db.SessionInfo
+	permPrompt        *permPromptState
+	questionItems     []questionItem
+	questionStep      int
+	questionAnswers   []string
+	questionCustom    bool
+	activeTodos       []map[string]any
+	thinkingCollapsed bool
+	mouseEnabled      bool
+	diffSplit         bool
+	keybinds          map[string]string
+	keybindEdit       string
+	attachments       []string
+	subagents         []db.SessionInfo
 
 	eventCh chan tea.Msg
 }
@@ -299,6 +311,15 @@ func Run(ctx context.Context, opts Options) error {
 	if v, ok := cliCfg["expandTools"].(bool); ok {
 		expandTools = v
 	}
+	thinking := true
+	if v, ok := cliCfg["thinking"].(bool); ok {
+		thinking = v
+	}
+	mouseEnabled := true
+	if v, ok := cliCfg["mouse"].(bool); ok {
+		mouseEnabled = v
+	}
+	keybinds := resolveKeybinds(cliCfg["keybinds"])
 
 	m := &tuiModel{
 		ctx:            ctx,
@@ -311,6 +332,9 @@ func Run(ctx context.Context, opts Options) error {
 		width:          80,
 		height:         24,
 		sidebar:        sidebar,
+		thinking:       thinking,
+		mouseEnabled:   mouseEnabled,
+		keybinds:       keybinds,
 		animations:     animations,
 		spinnerStyle:   spinnerStyle,
 		sound:          sound,
@@ -329,7 +353,10 @@ func Run(ctx context.Context, opts Options) error {
 
 	var teaOpts []tea.ProgramOption
 	if !opts.Mini {
-		teaOpts = append(teaOpts, tea.WithAltScreen(), tea.WithMouseCellMotion())
+		teaOpts = append(teaOpts, tea.WithAltScreen())
+		if mouseEnabled {
+			teaOpts = append(teaOpts, tea.WithMouseCellMotion())
+		}
 	} else {
 		teaOpts = append(teaOpts, tea.WithAltScreen())
 	}
@@ -493,11 +520,13 @@ func (m *tuiModel) sendPromptCmd(text string) tea.Cmd {
 	sid := m.sessionID
 	agent := m.agentName
 	modelRef := parseModelRef(m.modelRef)
+	auto := m.opts.Auto
 	return func() tea.Msg {
 		payload := map[string]any{
 			"id":    db.NewID("msg"),
 			"text":  text,
 			"agent": agent,
+			"auto":  auto,
 		}
 		if modelRef != nil {
 			payload["model"] = modelRef
@@ -631,6 +660,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.diffScroll = 0
 			m.overlay = overlayDiff
 		}
+
+	case subagentsLoadedMsg:
+		m.subagents = msg.Items
 
 	case loadedDataMsg:
 		m.models = msg.Models
@@ -888,33 +920,6 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "tab":
 			m.cycleAgent(&cmds)
 			return m, tea.Batch(cmds...)
-		case "ctrl+n":
-			cmds = append(cmds, m.newSessionCmd())
-			return m, tea.Batch(cmds...)
-		case "ctrl+p":
-			m.openOverlay(overlayCommands)
-			return m, textinput.Blink
-		case "ctrl+m":
-			m.openOverlay(overlayModels)
-			return m, textinput.Blink
-		case "ctrl+s":
-			m.openOverlay(overlaySessions)
-			return m, textinput.Blink
-		case "ctrl+t":
-			m.openOverlay(overlayThemes)
-			return m, textinput.Blink
-		case "ctrl+b":
-			m.sidebar = !m.sidebar
-			m.saveCLISetting("sidebar", m.sidebar)
-			m.resizeLayout()
-			m.refreshViewport()
-			return m, nil
-		case "ctrl+o":
-			m.expandTools = !m.expandTools
-			m.saveCLISetting("expandTools", m.expandTools)
-			m.refreshViewport()
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Tool output expanded: %v", m.expandTools)))
-			return m, tea.Batch(cmds...)
 		case "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9":
 			idx := int(msg.String()[4] - '1')
 			if idx >= 0 && idx < len(m.openTabs) {
@@ -959,6 +964,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.submitText(val, &cmds)
 			return m, tea.Batch(cmds...)
+		default:
+			if m.matchActionKey(msg.String(), &cmds) {
+				return m, tea.Batch(cmds...)
+			}
 		}
 		prevVal := m.input.Value()
 		prevH := m.promptBoxHeight()
@@ -980,7 +989,93 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+func (m *tuiModel) matchActionKey(k string, cmds *[]tea.Cmd) bool {
+	if k == "" {
+		return false
+	}
+	if len(m.keybinds) == 0 {
+		m.keybinds = defaultKeybinds()
+	}
+	for action, bound := range m.keybinds {
+		if bound != k {
+			continue
+		}
+		switch action {
+		case "palette":
+			m.openOverlay(overlayCommands)
+			*cmds = append(*cmds, textinput.Blink)
+			return true
+		case "models":
+			m.openOverlay(overlayModels)
+			*cmds = append(*cmds, textinput.Blink)
+			return true
+		case "sessions":
+			m.openOverlay(overlaySessions)
+			*cmds = append(*cmds, textinput.Blink)
+			return true
+		case "themes":
+			m.openOverlay(overlayThemes)
+			*cmds = append(*cmds, textinput.Blink)
+			return true
+		case "sidebar":
+			m.sidebar = !m.sidebar
+			m.saveCLISetting("sidebar", m.sidebar)
+			m.resizeLayout()
+			m.refreshViewport()
+			return true
+		case "tools":
+			m.expandTools = !m.expandTools
+			m.saveCLISetting("expandTools", m.expandTools)
+			m.refreshViewport()
+			*cmds = append(*cmds, m.setToast(fmt.Sprintf("Tool output expanded: %v", m.expandTools)))
+			return true
+		case "thinkFold":
+			m.thinkingCollapsed = !m.thinkingCollapsed
+			m.refreshViewport()
+			*cmds = append(*cmds, m.setToast(fmt.Sprintf("Thinking collapsed: %v", m.thinkingCollapsed)))
+			return true
+		case "mouse":
+			m.mouseEnabled = !m.mouseEnabled
+			m.saveCLISetting("mouse", m.mouseEnabled)
+			if m.mouseEnabled {
+				*cmds = append(*cmds, tea.EnableMouseCellMotion, m.setToast("Mouse capture ON"))
+			} else {
+				*cmds = append(*cmds, tea.DisableMouse, m.setToast("Mouse capture OFF (native drag copy)"))
+			}
+			return true
+		case "new":
+			*cmds = append(*cmds, m.newSessionCmd())
+			return true
+		}
+	}
+	return false
+}
+
 func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
+	fullText := text
+	if len(m.attachments) > 0 {
+		var attBlocks []string
+		for _, p := range m.attachments {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				attBlocks = append(attBlocks, fmt.Sprintf("[Attached: %s (unreadable: %v)]", p, err))
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(p))
+			if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" {
+				attBlocks = append(attBlocks, fmt.Sprintf("[Image Attachment: %s (%d bytes)]", filepath.Base(p), len(data)))
+			} else {
+				snippet := string(data)
+				if len(snippet) > 12000 {
+					snippet = snippet[:12000] + "\n... (truncated)"
+				}
+				attBlocks = append(attBlocks, fmt.Sprintf("```%s\n// %s\n%s\n```", strings.TrimPrefix(ext, "."), filepath.Base(p), snippet))
+			}
+		}
+		fullText = strings.Join(attBlocks, "\n\n") + "\n\n" + text
+		m.attachments = nil
+		m.resizeLayout()
+	}
 	m.busy = true
 	m.streamStart = time.Now()
 	m.streamChars = 0
@@ -991,7 +1086,7 @@ func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
 		Timestamp: time.Now(),
 	})
 	m.refreshViewport()
-	*cmds = append(*cmds, m.sendPromptCmd(text))
+	*cmds = append(*cmds, m.sendPromptCmd(fullText))
 	if m.animations {
 		*cmds = append(*cmds, m.animTickCmd())
 	}
@@ -1351,6 +1446,42 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		m.expandTools = !m.expandTools
 		m.saveCLISetting("expandTools", m.expandTools)
 		*cmds = append(*cmds, m.setToast(fmt.Sprintf("Tool output expanded: %v", m.expandTools)))
+	case "attach":
+		if argStr == "" {
+			*cmds = append(*cmds, m.setToast("Usage: /attach <file-or-image-path> (or /attach clear)"))
+			return false
+		}
+		if strings.EqualFold(argStr, "clear") {
+			m.attachments = nil
+			m.resizeLayout()
+			*cmds = append(*cmds, m.setToast("Cleared attachments"))
+			return false
+		}
+		target := argStr
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(m.dir, target)
+		}
+		if st, err := os.Stat(target); err != nil || st.IsDir() {
+			*cmds = append(*cmds, m.setToast("File not found: "+argStr))
+			return false
+		}
+		m.attachments = append(m.attachments, target)
+		m.resizeLayout()
+		*cmds = append(*cmds, m.setToast("Attached: "+filepath.Base(target)))
+	case "subagents":
+		*cmds = append(*cmds, m.loadSubagentsCmd())
+		m.openOverlay(overlaySubagents)
+	case "keybinds":
+		m.keybindEdit = ""
+		m.openOverlay(overlayKeybinds)
+	case "mouse":
+		m.mouseEnabled = !m.mouseEnabled
+		m.saveCLISetting("mouse", m.mouseEnabled)
+		if m.mouseEnabled {
+			*cmds = append(*cmds, tea.EnableMouseCellMotion, m.setToast("Mouse capture ON"))
+		} else {
+			*cmds = append(*cmds, tea.DisableMouse, m.setToast("Mouse capture OFF (native drag copy)"))
+		}
 	case "status":
 		m.infoModal = m.buildStatusModal()
 		m.overlay = overlayInfo
@@ -1597,6 +1728,8 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			{Label: "Expand tools", Hint: fmt.Sprintf("%v", m.expandTools), Value: "expandTools"},
 			{Label: "Sidebar", Hint: fmt.Sprintf("%v", m.sidebar), Value: "sidebar"},
 			{Label: "Thinking display", Hint: fmt.Sprintf("%v", m.thinking), Value: "thinking"},
+			{Label: "Mouse capture", Hint: fmt.Sprintf("%v", m.mouseEnabled), Value: "mouse"},
+			{Label: "Keybindings", Hint: "customize", Value: "keybinds"},
 			{Label: "Auto-approve permissions", Hint: fmt.Sprintf("%v", m.opts.Auto), Value: "auto"},
 		}
 		for _, it := range all {
@@ -1729,9 +1862,34 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			{Label: "Deny", Hint: "block call", Value: "deny"},
 		}
 	case overlayQuestion:
-		if len(m.questionItems) > 0 {
-			for _, opt := range m.questionItems[0].Options {
-				items = append(items, overlayItem{Label: opt, Value: opt})
+		if m.questionStep < len(m.questionItems) {
+			if m.questionCustom {
+				items = []overlayItem{{Label: "Submit custom answer", Hint: "Enter", Value: "__custom_submit__"}}
+			} else {
+				for _, opt := range m.questionItems[m.questionStep].Options {
+					items = append(items, overlayItem{Label: opt, Value: opt})
+				}
+				items = append(items, overlayItem{Label: "✎ Type custom answer...", Hint: "free text", Value: "__custom_text__"})
+			}
+		}
+	case overlaySubagents:
+		for _, sa := range m.subagents {
+			lbl := formatSubagentLine(sa.ID, sa.Title, sa.Agent)
+			if q == "" || strings.Contains(strings.ToLower(lbl), q) {
+				items = append(items, overlayItem{Label: lbl, Hint: sa.ID, Value: sa.ID})
+			}
+		}
+	case overlayKeybinds:
+		if m.keybindEdit != "" {
+			items = []overlayItem{{Label: "Save keybind for '" + m.keybindEdit + "'", Hint: "e.g. ctrl+k, alt+p", Value: "__kb_save__"}}
+		} else {
+			if len(m.keybinds) == 0 {
+				m.keybinds = defaultKeybinds()
+			}
+			for _, spec := range keybindActionLabels() {
+				if q == "" || strings.Contains(strings.ToLower(spec.Action+" "+spec.Desc), q) {
+					items = append(items, overlayItem{Label: spec.Desc, Hint: m.keybinds[spec.Action], Value: spec.Action})
+				}
 			}
 		}
 	}
@@ -1748,13 +1906,23 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		return nil
 	}
 	if m.overlay == overlayDiff {
-		lines := strings.Split(strings.TrimRight(m.diffText, "\n"), "\n")
+		rendered := m.diffText
+		modalW := minInt(96, maxInt(36, m.width-4))
+		if m.diffSplit {
+			rendered = renderSplitDiff(m.diffText, modalW-6, m.pal)
+		} else {
+			rendered = renderUnifiedDiff(m.diffText, modalW-6, m.pal)
+		}
+		lines := strings.Split(rendered, "\n")
 		maxShow := maxInt(6, m.height-10)
 		maxScroll := maxInt(0, len(lines)-maxShow)
 		switch msg.String() {
 		case "esc", "q", "enter", "ctrl+c":
 			m.overlay = overlayNone
 			m.input.Focus()
+		case "tab", "s":
+			m.diffSplit = !m.diffSplit
+			m.diffScroll = 0
 		case "up", "k":
 			if m.diffScroll > 0 {
 				m.diffScroll--
@@ -1780,6 +1948,12 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		}
 		if m.overlay == overlayQuestion {
 			m.questionItems = nil
+			m.questionAnswers = nil
+			m.questionStep = 0
+			m.questionCustom = false
+		}
+		if m.overlay == overlayKeybinds {
+			m.keybindEdit = ""
 		}
 		if m.overlay == overlayThemes && m.prevTheme != "" {
 			m.applyTheme(m.prevTheme)
@@ -1978,6 +2152,19 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.thinking = !m.thinking
 				m.saveCLISetting("thinking", m.thinking)
 				m.openOverlay(overlaySettings)
+			case "mouse":
+				m.mouseEnabled = !m.mouseEnabled
+				m.saveCLISetting("mouse", m.mouseEnabled)
+				if m.mouseEnabled {
+					*cmds = append(*cmds, tea.EnableMouseCellMotion)
+				} else {
+					*cmds = append(*cmds, tea.DisableMouse)
+				}
+				m.openOverlay(overlaySettings)
+			case "keybinds":
+				m.keybindEdit = ""
+				m.openOverlay(overlayKeybinds)
+				return textinput.Blink
 			case "auto":
 				m.opts.Auto = !m.opts.Auto
 				m.openOverlay(overlaySettings)
@@ -2090,10 +2277,69 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				*cmds = append(*cmds, m.replyPermissionCmd(reqID, sel.Value))
 			}
 		case overlayQuestion:
+			if m.questionCustom {
+				ans := strings.TrimSpace(m.filterInput.Value())
+				if ans == "" {
+					m.questionCustom = false
+					m.openOverlay(overlayQuestion)
+					return textinput.Blink
+				}
+				m.questionCustom = false
+				m.questionAnswers = append(m.questionAnswers, ans)
+			} else if sel.Value == "__custom_text__" {
+				m.questionCustom = true
+				m.overlay = overlayQuestion
+				m.filterInput.SetValue("")
+				m.filterInput.Prompt = "Answer> "
+				m.filterInput.Placeholder = "Type your answer and press Enter..."
+				m.filterInput.Focus()
+				return textinput.Blink
+			} else {
+				m.questionAnswers = append(m.questionAnswers, sel.Value)
+			}
+			m.questionStep++
+			if m.questionStep < len(m.questionItems) {
+				m.overlay = overlayQuestion
+				m.overlayIndex = 0
+				m.filterInput.SetValue("")
+				m.filterInput.Prompt = "> "
+				m.filterInput.Focus()
+				return textinput.Blink
+			}
+			joined := strings.Join(m.questionAnswers, " | ")
 			m.questionItems = nil
-			m.input.SetValue(sel.Value)
+			m.questionAnswers = nil
+			m.questionStep = 0
+			m.input.SetValue(joined)
 			m.input.CursorEnd()
-			*cmds = append(*cmds, m.setToast("Selected: "+truncateStr(sel.Value, 24)))
+			*cmds = append(*cmds, m.setToast("Answered: "+truncateStr(joined, 26)))
+		case overlaySubagents:
+			if sel.Value != "" {
+				*cmds = append(*cmds, m.loadSessionCmd(sel.Value))
+			}
+		case overlayKeybinds:
+			if m.keybindEdit != "" {
+				newKey := strings.ToLower(strings.TrimSpace(m.filterInput.Value()))
+				action := m.keybindEdit
+				m.keybindEdit = ""
+				if newKey != "" {
+					if m.keybinds == nil {
+						m.keybinds = defaultKeybinds()
+					}
+					m.keybinds[action] = newKey
+					m.saveCLISetting("keybinds", m.keybinds)
+					*cmds = append(*cmds, m.setToast(fmt.Sprintf("Keybind %s = %s", action, newKey)))
+				}
+				m.openOverlay(overlayKeybinds)
+				return textinput.Blink
+			}
+			m.keybindEdit = sel.Value
+			m.overlay = overlayKeybinds
+			m.filterInput.SetValue("")
+			m.filterInput.Prompt = "Key> "
+			m.filterInput.Placeholder = "e.g. ctrl+k, alt+m"
+			m.filterInput.Focus()
+			return textinput.Blink
 		}
 		m.refreshViewport()
 		return tea.Batch(*cmds...)
@@ -2168,8 +2414,16 @@ func (m *tuiModel) mainPaneWidth() int {
 }
 
 func (m *tuiModel) promptBoxHeight() int {
-	// 1 top half-block cap + input lines + 1 meta row + 1 bottom half-block lip
-	return 1 + m.input.visibleHeight() + 2
+	// 1 top half-block cap + optional attachment bar + input lines + inner spacer + 1 meta row + 1 bottom lip
+	attH := 0
+	if len(m.attachments) > 0 {
+		attH = 1
+	}
+	innerGap := 0
+	if m.height >= 20 {
+		innerGap = 1
+	}
+	return 1 + attH + m.input.visibleHeight() + innerGap + 2
 }
 
 func (m *tuiModel) resizeLayout() {
@@ -2204,7 +2458,11 @@ func (m *tuiModel) resizeLayout() {
 	m.filterInput.Width = maxInt(16, modalW-10)
 
 	const footerH = 1
-	vpH := m.height - m.tabBarHeight() - m.promptBoxHeight() - footerH
+	footerGap := 0
+	if m.height >= 20 {
+		footerGap = 1
+	}
+	vpH := m.height - m.tabBarHeight() - m.promptBoxHeight() - footerGap - footerH
 	if vpH < 4 {
 		vpH = 4
 	}
@@ -2272,7 +2530,8 @@ func (m *tuiModel) refreshViewport() {
 			var parts []string
 			parts = append(parts, hdr)
 			if m.thinking && strings.TrimSpace(e.Reasoning) != "" {
-				parts = append(parts, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Italic(true).Width(contentW).Render("Thinking: "+strings.TrimSpace(e.Reasoning)))
+				isLastStreaming := m.busy && i == len(m.entries)-1
+				parts = append(parts, renderThinkingCard(e.Reasoning, m.animFrame, mainW, m.pal, isLastStreaming, m.thinkingCollapsed, m.animations))
 			}
 			for _, t := range e.Tools {
 				if t.Name == "todowrite" && t.Status == "completed" {
@@ -2444,10 +2703,17 @@ func (m *tuiModel) View() string {
 		}
 	}
 	promptBox := m.renderPromptBox(mainW)
+	footerGap := 0
+	if m.height >= 20 {
+		footerGap = 1
+	}
 	leftCol := lipgloss.JoinVertical(lipgloss.Left, vpView, promptBox)
+	if footerGap > 0 {
+		leftCol = lipgloss.JoinVertical(lipgloss.Left, leftCol, lipgloss.NewStyle().Background(m.pal.Bg).Width(mainW).Render(""))
+	}
 	var body string
 	if m.hasSidebar() {
-		sb := m.renderSidebar(30, m.viewport.Height+m.promptBoxHeight())
+		sb := m.renderSidebar(30, m.viewport.Height+m.promptBoxHeight()+footerGap)
 		body = lipgloss.NewStyle().Background(m.pal.Bg).Padding(0, 1).Render(
 			lipgloss.JoinHorizontal(lipgloss.Top, leftCol, " ", sb),
 		)
@@ -2476,10 +2742,7 @@ func (m *tuiModel) View() string {
 
 	if m.overlay != overlayNone {
 		modal := m.renderOverlay()
-		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal,
-			lipgloss.WithWhitespaceChars(" "),
-			lipgloss.WithWhitespaceForeground(m.pal.Bg),
-		)
+		return compositeOverlay(screen, modal, m.width, m.height, m.pal)
 	}
 	return screen
 }
@@ -2526,7 +2789,14 @@ func (m *tuiModel) renderOverlay() string {
 	if m.overlay == overlayDiff {
 		modalW := minInt(96, maxInt(36, m.width-4))
 		maxShow := maxInt(6, m.height-10)
-		colored := renderUnifiedDiff(m.diffText, modalW-6, m.pal)
+		modeLabel := "unified"
+		colored := ""
+		if m.diffSplit {
+			modeLabel = "split"
+			colored = renderSplitDiff(m.diffText, modalW-6, m.pal)
+		} else {
+			colored = renderUnifiedDiff(m.diffText, modalW-6, m.pal)
+		}
 		lines := strings.Split(colored, "\n")
 		start := m.diffScroll
 		if start >= len(lines) {
@@ -2534,8 +2804,8 @@ func (m *tuiModel) renderOverlay() string {
 		}
 		end := minInt(len(lines), start+maxShow)
 		body := strings.Join(lines[start:end], "\n")
-		hdr := fmt.Sprintf("Git Diff (%d–%d of %d)", start+1, end, len(lines))
-		return renderInfoModal(hdr, body, "↑↓/PgUp/PgDn scroll  •  Esc / Enter close", modalW+4, m.pal)
+		hdr := fmt.Sprintf("Git Diff [%s] (%d–%d of %d)", modeLabel, start+1, end, len(lines))
+		return renderInfoModal(hdr, body, "Tab/s split  •  ↑↓/PgUp/PgDn scroll  •  Esc close", modalW+4, m.pal)
 	}
 	if m.overlay == overlayPermission && m.permPrompt != nil {
 		modalW := minInt(66, maxInt(34, m.width-4))
@@ -2560,13 +2830,20 @@ func (m *tuiModel) renderOverlay() string {
 			lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("↑↓ choose  •  Enter confirm  •  Esc deny")
 		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(m.pal.Warning).Background(m.pal.BgPanel).Padding(1, 2).Width(modalW).Render(inner)
 	}
-	if m.overlay == overlayQuestion && len(m.questionItems) > 0 {
+	if m.overlay == overlayQuestion && m.questionStep < len(m.questionItems) {
 		modalW := minInt(66, maxInt(34, m.width-4))
 		rowW := modalW - 6
-		q := m.questionItems[0]
-		title := "Question"
+		q := m.questionItems[m.questionStep]
+		title := fmt.Sprintf("Question (%d/%d)", m.questionStep+1, len(m.questionItems))
 		if q.Header != "" {
-			title = q.Header
+			title = fmt.Sprintf("%s (%d/%d)", q.Header, m.questionStep+1, len(m.questionItems))
+		}
+		if m.questionCustom {
+			inner := lipgloss.NewStyle().Foreground(m.pal.Secondary).Bold(true).Render(title) + "\n\n" +
+				lipgloss.NewStyle().Foreground(m.pal.Text).Render(q.Question) + "\n\n" +
+				m.filterInput.View() + "\n\n" +
+				lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("Enter submit  •  Esc close")
+			return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(m.pal.Secondary).Background(m.pal.BgPanel).Padding(1, 2).Width(modalW).Render(inner)
 		}
 		items := m.overlayItems()
 		var rows []string
@@ -2621,6 +2898,13 @@ func (m *tuiModel) renderOverlay() string {
 		title = "Session Timeline"
 	case overlayFind:
 		title = "Find in Session"
+	case overlaySubagents:
+		title = "Subagent Sessions"
+	case overlayKeybinds:
+		title = "Keybindings"
+		if m.keybindEdit != "" {
+			title = "Remap Keybind: " + m.keybindEdit
+		}
 	}
 
 	modalW := minInt(70, maxInt(34, m.width-4))
@@ -2755,7 +3039,15 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 
 	inputLines := m.input.renderLines(m.pal, accent)
 	hasAbove, hasBelow := m.input.scrollIndicators()
-	totalBorderRows := len(inputLines) + 3 // top cap + input lines + meta row + bottom lip
+	attH := 0
+	if len(m.attachments) > 0 {
+		attH = 1
+	}
+	innerGap := 0
+	if m.height >= 20 {
+		innerGap = 1
+	}
+	totalBorderRows := 1 + attH + len(inputLines) + innerGap + 2 // top cap + att + input + gap + meta + bottom lip
 	dimBar := mixColor(m.pal.BgPanel, accent, 0.35)
 	barIdx := 0
 	nextBar := func(glyph string) string {
@@ -2769,6 +3061,19 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 	var rows []string
 	// Subtle top half-block cap (always shown for crisp separation even on short Termux screens).
 	rows = append(rows, nextBar("╻")+capStyle.Render(strings.Repeat("▄", innerW)))
+
+	if len(m.attachments) > 0 {
+		names := make([]string, 0, len(m.attachments))
+		for _, p := range m.attachments {
+			names = append(names, filepath.Base(p))
+		}
+		barTxt := formatAttachmentsBar(names, innerW-3, m.pal)
+		padW := innerW - 2 - lipgloss.Width(barTxt)
+		if padW < 0 {
+			padW = 0
+		}
+		rows = append(rows, nextBar("┃")+padBg.Render(" ")+barTxt+padBg.Render(strings.Repeat(" ", padW+1)))
+	}
 
 	for i, ln := range inputLines {
 		prefix := padBg.Render("   ")
@@ -2784,6 +3089,10 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 			rightChar = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Background(m.pal.BgElement).Render("▼")
 		}
 		rows = append(rows, nextBar("┃")+prefix+ln+rightChar)
+	}
+	// Clean inner breathing-room row separating input text from agent/model metaRow.
+	if innerGap > 0 {
+		rows = append(rows, nextBar("┃")+padBg.Render(strings.Repeat(" ", innerW)))
 	}
 
 	// Strictly non-wrapping metadata row (Agent pill + truncated Model + optional Provider/tags/TPS + dir:branch).

@@ -226,7 +226,7 @@ func TestPromptBoxFullAreaGeometryAndOverflow(t *testing.T) {
 		}
 	}
 
-	// 3. Wide desktop with sidebar (120x40): sidebar aligns full height alongside viewport + promptBox.
+	// 3. Wide desktop with sidebar (120x40): sidebar aligns full height alongside viewport + promptBox + footer gap.
 	m.input.SetValue("")
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	wide := m.View()
@@ -234,10 +234,45 @@ func TestPromptBoxFullAreaGeometryAndOverflow(t *testing.T) {
 	if len(lines) != 40 {
 		t.Fatalf("expected exact 40 rows on wide sidebar layout, got %d", len(lines))
 	}
-	// Row 38 (just above footer) should still contain the sidebar's bottom rounded corner '╯' aligned with promptBox lip '╹▀'.
-	if !strings.Contains(lines[38], "╹") || !strings.Contains(lines[38], "╯") {
-		t.Fatalf("expected promptBox bottom lip and sidebar bottom corner aligned on row 38; got %q", lines[38])
+	// Row 37 has promptBox bottom lip '╹▀' (row 38 is clean 1-line gap, row 39 is footer); sidebar '╯' ends at row 38.
+	if !strings.Contains(lines[37], "╹") || !strings.Contains(lines[38], "╯") {
+		t.Fatalf("expected promptBox bottom lip on row 37 and sidebar bottom corner on row 38; got r37=%q r38=%q", lines[37], lines[38])
 	}
+
+	// 4. Ayu contrast lift + Thinking card + Split diff + Compositor + Multi-step Question + Keybinds
+	ayu := paletteForTheme("ayu")
+	if ayu.BgElement == "#0f131a" {
+		t.Fatalf("expected ensurePaletteContrast to lift ayu BgElement above near-black #0f131a")
+	}
+	tc := renderThinkingCard("Step 1 reasoning", 2, 50, ayu, true, false, true)
+	if !strings.Contains(tc, "Thinking") || !strings.Contains(tc, "Step 1 reasoning") {
+		t.Fatalf("expected styled Thinking card; got:\n%s", tc)
+	}
+	tcFold := renderThinkingCard("Line 1\nLine 2", 2, 50, ayu, false, true, true)
+	if !strings.Contains(tcFold, "2 lines") {
+		t.Fatalf("expected collapsed thinking card line count; got:\n%s", tcFold)
+	}
+	split := renderSplitDiff("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new", 72, ayu)
+	if !strings.Contains(split, "OLD (HEAD)") || !strings.Contains(split, "NEW (WORKSPACE)") || !strings.Contains(split, "│") {
+		t.Fatalf("expected side-by-side split diff; got:\n%s", split)
+	}
+	if len(embeddedSCMQueries()) == 0 {
+		t.Fatalf("expected embedded .scm queries accessible")
+	}
+	if !strings.Contains(osc8Link("DZ", "https://example.com", ayu), "\x1b]8;;https://example.com\x1b\\") {
+		t.Fatalf("expected OSC-8 hyperlink escape sequence")
+	}
+	comp := compositeOverlay(wide, renderInfoModal("Modal", "Body", "Esc", 50, ayu), 120, 40, ayu)
+	if gotH := strings.Count(comp, "\n") + 1; gotH != 40 || !strings.Contains(comp, "Modal") {
+		t.Fatalf("expected compositor modal layered cleanly in 40 rows; h=%d", gotH)
+	}
+
+	// Keybinds overlay opens cleanly
+	m.openOverlay(overlayKeybinds)
+	if !strings.Contains(m.View(), "Keybindings") || !strings.Contains(m.View(), "Fold/expand Thinking") {
+		t.Fatalf("expected Keybindings modal")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 }
 
 func lipglossWidth(s string) int {

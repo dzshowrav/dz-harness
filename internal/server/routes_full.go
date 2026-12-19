@@ -16,6 +16,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/assets"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
+	"github.com/dzshowrav/dz-harness/internal/lsp"
 	"github.com/dzshowrav/dz-harness/internal/mcp"
 	"github.com/dzshowrav/dz-harness/internal/models"
 	"github.com/dzshowrav/dz-harness/internal/plugin"
@@ -489,7 +490,22 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 
 	// MCP add/remove/connect/disconnect/resource
 	mux.HandleFunc("/api/mcp/resource", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		out := []map[string]any{}
+		if mcpMap, ok := cfg["mcp"].(map[string]any); ok {
+			for name, entry := range mcpMap {
+				mp, _ := entry.(map[string]any)
+				typ, _ := mp["type"].(string)
+				out = append(out, map[string]any{
+					"server": name,
+					"uri":    "mcp://" + name + "/resources",
+					"name":   name,
+					"type":   typ,
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("/api/experimental/mcp/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/api/experimental/mcp/")
@@ -697,10 +713,70 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("/api/plugin/gui", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		dir := requestDirectory(r)
+		out := []map[string]any{}
+		for _, base := range []string{filepath.Join(dir, ".opencode", "plugin"), filepath.Join(s.Opts.Global.Config, "plugin")} {
+			if entries, err := os.ReadDir(base); err == nil {
+				for _, e := range entries {
+					out = append(out, map[string]any{
+						"name": e.Name(),
+						"path": filepath.Join(base, e.Name()),
+						"dir":  e.IsDir(),
+					})
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("/api/reference", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		dir := requestDirectory(r)
+		q := strings.ToLower(r.URL.Query().Get("query"))
+		refs := []map[string]any{}
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor") {
+				return filepath.SkipDir
+			}
+			if !d.IsDir() {
+				rel, _ := filepath.Rel(dir, p)
+				if q == "" || strings.Contains(strings.ToLower(rel), q) {
+					refs = append(refs, map[string]any{"kind": "file", "name": rel, "path": p})
+					if len(refs) >= 120 {
+						return fs.SkipAll
+					}
+				}
+			}
+			return nil
+		})
+		writeJSON(w, http.StatusOK, refs)
+	})
+	mux.HandleFunc("/api/lsp", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, lsp.ProbeServers())
+	})
+	mux.HandleFunc("/api/lsp/diagnostics", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		writeJSON(w, http.StatusOK, lsp.CollectDiagnostics(r.Context(), dir))
+	})
+	mux.HandleFunc("/api/fs/watch", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Streaming unsupported"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		_, _ = w.Write([]byte(": connected\n\n"))
+		flusher.Flush()
+		watchDirectory(r.Context(), dir, 1200*time.Millisecond, func(ev FileChangeEvent) {
+			s.publishFileChange(dir, ev)
+			b, _ := json.Marshal(ev)
+			_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+			flusher.Flush()
+		})
 	})
 	mux.HandleFunc("/api/debug/location", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []string{requestDirectory(r)})
@@ -777,7 +853,39 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		}
 	})
 	mux.HandleFunc("/api/pty/", func(w http.ResponseWriter, r *http.Request) {
-		id := strings.TrimPrefix(r.URL.Path, "/api/pty/")
+		rest := strings.TrimPrefix(r.URL.Path, "/api/pty/")
+		if strings.HasSuffix(rest, "/stream") {
+			id := strings.TrimSuffix(rest, "/stream")
+			ptyMu.Lock()
+			ps, ok := ptyRegistry[id]
+			ptyMu.Unlock()
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "PTY not found"})
+				return
+			}
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Streaming unsupported"})
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			b, _ := json.Marshal(map[string]any{"id": ps.ID, "output": ps.Output, "exitCode": ps.ExitCode, "status": ps.Status})
+			_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+			flusher.Flush()
+			return
+		}
+		if strings.HasSuffix(rest, "/resize") {
+			id := strings.TrimSuffix(rest, "/resize")
+			var body struct {
+				Cols int `json:"cols"`
+				Rows int `json:"rows"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "cols": body.Cols, "rows": body.Rows})
+			return
+		}
+		id := rest
 		switch r.Method {
 		case http.MethodGet:
 			ptyMu.Lock()
@@ -890,61 +998,4 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	_ = time.Now
 	_ = hex.EncodeToString
 	_ = rand.Read
-}
-
-func webUIHTML(ver, srvURL string) string {
-	return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>DZ HARNESS v` + ver + `</title>
-<link rel="icon" type="image/svg+xml" href="/logo.svg"/>
-<style>
-  :root { --bg:#0a0a0a; --panel:#141414; --elem:#1e1e1e; --border:#2e2e2e; --text:#eeeeee; --muted:#808080; --accent:#fa6700; --blue:#5c9cf5; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); color:var(--text); display:flex; flex-direction:column; min-height:100vh; }
-  header { padding:14px 20px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
-  .brand { display:flex; align-items:center; gap:10px; }
-  .brand img { width:28px; height:28px; border-radius:6px; display:block; }
-  .badge { background:var(--accent); color:#ffffff; font-weight:700; padding:3px 8px; border-radius:4px; }
-  main { flex:1; max-width:960px; width:100%; margin:0 auto; padding:24px 16px; display:flex; flex-direction:column; gap:16px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:16px; }
-  .row { display:flex; gap:12px; flex-wrap:wrap; }
-  .row .card { flex:1; min-width:240px; }
-  h3 { margin:0 0 8px 0; color:var(--accent); font-size:14px; text-transform:uppercase; }
-  pre { margin:0; white-space:pre-wrap; word-break:break-word; color:var(--muted); font-size:12px; max-height:240px; overflow:auto; }
-  a { color:var(--blue); text-decoration:none; }
-</style>
-</head>
-<body>
-  <header>
-    <div class="brand"><img src="/logo.svg" alt="DZ HARNESS"/><span class="badge">DZ HARNESS</span><strong>v` + ver + `</strong></div>
-    <div><a href="/openapi.json">OpenAPI 3.1 (175 paths)</a></div>
-  </header>
-  <main>
-    <div class="card">
-      <h3>Server Status</h3>
-      <p>Listening at <code>` + srvURL + `</code> (100% offline-capable local web console)</p>
-    </div>
-    <div class="row">
-      <div class="card"><h3>Sessions</h3><pre id="sessions">Loading...</pre></div>
-      <div class="card"><h3>Models</h3><pre id="models">Loading...</pre></div>
-      <div class="card"><h3>Agents</h3><pre id="agents">Loading...</pre></div>
-    </div>
-  </main>
-<script>
-async function load() {
-  const token = location.hash.startsWith('#pair=') ? location.hash.slice(6) : '';
-  const opts = {};
-  const fetchJSON = async (u) => { const r = await fetch(u, opts); return r.ok ? r.json() : null; };
-  const [ses, mod, ag] = await Promise.all([fetchJSON('/api/session'), fetchJSON('/api/model'), fetchJSON('/api/agent')]);
-  document.getElementById('sessions').textContent = ses ? JSON.stringify(ses.data || [], null, 2) : 'Auth required via Basic Auth';
-  document.getElementById('models').textContent = mod ? (mod.data || []).map(m => m.providerID + '/' + m.id).join('\n') : 'Auth required';
-  document.getElementById('agents').textContent = ag ? (ag.data || []).map(a => a.id + ' (' + a.mode + ')').join('\n') : 'Auth required';
-}
-load();
-</script>
-</body>
-</html>`
 }

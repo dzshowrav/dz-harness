@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/dzshowrav/dz-harness/internal/assets"
 )
 
 var (
@@ -15,7 +16,29 @@ var (
 	reMDBullet  = regexp.MustCompile(`^(\s*)[-*+]\s+(.*)$`)
 	reMDNum     = regexp.MustCompile(`^(\s*)(\d+[.)])\s+(.*)$`)
 	reMDHR      = regexp.MustCompile(`^(\s*[-*_]\s*){3,}$`)
+	reMDLink    = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^)\s]+)\)`)
 )
+
+// embeddedSCMQueries returns the list of embedded tree-sitter query files used to guide highlighter metadata.
+func embeddedSCMQueries() []string {
+	entries, err := assets.Embedded.ReadDir("queries")
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".scm") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// osc8Link wraps visible label text in a terminal OSC-8 clickable hyperlink escape sequence.
+func osc8Link(label, targetURL string, pal Palette) string {
+	styled := lipgloss.NewStyle().Foreground(pal.Secondary).Underline(true).Render(label)
+	return "\x1b]8;;" + targetURL + "\x1b\\" + styled + "\x1b]8;;\x1b\\"
+}
 
 // renderMarkdown renders assistant prose into styled terminal lines using pure Go.
 func renderMarkdown(raw string, width int, pal Palette, findQuery string) string {
@@ -278,9 +301,20 @@ func renderInlineMD(line string, pal Palette, findQuery string) string {
 				continue
 			}
 		}
+		// Inline markdown link [label](https://...) -> OSC-8 clickable link
+		if rs[i] == '[' {
+			rest := string(rs[i:])
+			if m := reMDLink.FindStringSubmatchIndex(rest); m != nil && m[0] == 0 {
+				label := rest[m[2]:m[3]]
+				linkURL := rest[m[4]:m[5]]
+				sb.WriteString(osc8Link(label, linkURL, pal))
+				i += len([]rune(rest[:m[1]]))
+				continue
+			}
+		}
 		// Collect plain run until next special token
 		start := i
-		for i < n && rs[i] != '`' && rs[i] != '*' {
+		for i < n && rs[i] != '`' && rs[i] != '*' && rs[i] != '[' {
 			i++
 		}
 		if i == start {
@@ -407,17 +441,83 @@ func highlightCodeLine(line, lang string, kws map[string]bool, pal Palette) stri
 		return lipgloss.NewStyle().Foreground(pal.TextMuted).Italic(true).Render(line)
 	}
 	// JSON / YAML key coloring
-	if lang == "json" {
-		if idx := strings.Index(line, "\":"); idx > 0 {
-			open := strings.Index(line, "\"")
-			if open >= 0 && open < idx {
-				return lipgloss.NewStyle().Foreground(pal.Text).Render(line[:open]) +
-					lipgloss.NewStyle().Foreground(pal.Secondary).Render(line[open:idx+1]) +
-					highlightTokens(line[idx+1:], nil, pal)
+	if lang == "json" || lang == "yaml" || lang == "yml" {
+		sep := "\":"
+		if lang == "yaml" || lang == "yml" {
+			sep = ":"
+		}
+		if idx := strings.Index(line, sep); idx > 0 {
+			keyPart := line[:idx+len(sep)-1]
+			if lang == "json" {
+				open := strings.Index(line, "\"")
+				if open >= 0 && open < idx {
+					return lipgloss.NewStyle().Foreground(pal.Text).Render(line[:open]) +
+						lipgloss.NewStyle().Foreground(pal.Secondary).Render(line[open:idx+1]) +
+						highlightTokens(line[idx+1:], nil, pal)
+				}
+			} else if !strings.Contains(strings.TrimSpace(keyPart), " ") {
+				return lipgloss.NewStyle().Foreground(pal.Secondary).Render(keyPart) +
+					lipgloss.NewStyle().Foreground(pal.TextMuted).Render(":") +
+					highlightTokens(line[idx+1:], langKeywords["py"], pal)
 			}
 		}
 	}
+	// HTML / JSX tags
+	if (lang == "html" || lang == "xml") && strings.Contains(line, "<") {
+		return highlightHTML(line, pal)
+	}
 	return highlightTokens(line, kws, pal)
+}
+
+func highlightHTML(line string, pal Palette) string {
+	tagSt := lipgloss.NewStyle().Foreground(pal.Primary)
+	attrSt := lipgloss.NewStyle().Foreground(pal.Secondary)
+	strSt := lipgloss.NewStyle().Foreground(pal.Success)
+	txtSt := lipgloss.NewStyle().Foreground(pal.Text)
+	var sb strings.Builder
+	rs := []rune(line)
+	inTag := false
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if r == '<' {
+			inTag = true
+			sb.WriteString(tagSt.Render("<"))
+			continue
+		}
+		if r == '>' {
+			inTag = false
+			sb.WriteString(tagSt.Render(">"))
+			continue
+		}
+		if inTag && (r == '"' || r == '\'') {
+			q := r
+			j := i + 1
+			for j < len(rs) && rs[j] != q {
+				j++
+			}
+			if j < len(rs) {
+				j++
+			}
+			sb.WriteString(strSt.Render(string(rs[i:j])))
+			i = j - 1
+			continue
+		}
+		if inTag && (unicode.IsLetter(r) || r == '/' || r == '-') {
+			j := i
+			for j < len(rs) && (unicode.IsLetter(rs[j]) || unicode.IsDigit(rs[j]) || rs[j] == '-' || rs[j] == '_' || rs[j] == '/') {
+				j++
+			}
+			if j < len(rs) && rs[j] == '=' {
+				sb.WriteString(attrSt.Render(string(rs[i:j])))
+			} else {
+				sb.WriteString(tagSt.Render(string(rs[i:j])))
+			}
+			i = j - 1
+			continue
+		}
+		sb.WriteString(txtSt.Render(string(r)))
+	}
+	return sb.String()
 }
 
 func highlightTokens(line string, kws map[string]bool, pal Palette) string {
@@ -466,7 +566,17 @@ func highlightTokens(line string, kws map[string]bool, pal Palette) string {
 			i = j
 			continue
 		}
-		// Identifiers / keywords
+		// Decorators / annotations (@override, @decorator)
+		if rs[i] == '@' && i+1 < n && unicode.IsLetter(rs[i+1]) {
+			j := i + 1
+			for j < n && (unicode.IsLetter(rs[j]) || unicode.IsDigit(rs[j]) || rs[j] == '_' || rs[j] == '.') {
+				j++
+			}
+			sb.WriteString(lipgloss.NewStyle().Foreground(pal.Warning).Render(string(rs[i:j])))
+			i = j
+			continue
+		}
+		// Identifiers / keywords / capitalized Types
 		if unicode.IsLetter(rs[i]) || rs[i] == '_' {
 			j := i
 			for j < n && (unicode.IsLetter(rs[j]) || unicode.IsDigit(rs[j]) || rs[j] == '_') {
@@ -475,6 +585,8 @@ func highlightTokens(line string, kws map[string]bool, pal Palette) string {
 			word := string(rs[i:j])
 			if kws != nil && kws[word] {
 				sb.WriteString(kwStyle.Render(word))
+			} else if len(word) > 1 && unicode.IsUpper(rs[i]) {
+				sb.WriteString(lipgloss.NewStyle().Foreground(pal.Secondary).Render(word))
 			} else {
 				sb.WriteString(txtStyle.Render(word))
 			}

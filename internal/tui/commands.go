@@ -97,8 +97,12 @@ var builtinSlashCommands = []slashCmd{
 	{Name: "compact", Title: "Compact session", Description: "Summarize & compact session context", Category: "Session"},
 	{Name: "undo", Title: "Undo previous message", Description: "Revert the last user/assistant turn", Category: "Session"},
 	{Name: "redo", Title: "Redo", Description: "Restore the reverted turn", Category: "Session"},
-	{Name: "diff", Title: "View git diff", Description: "Show colorized workspace git diff", Category: "Session"},
+	{Name: "diff", Title: "View git diff", Description: "Show unified or split git diff viewer", Category: "Session"},
 	{Name: "tools", Title: "Toggle tool output", Description: "Expand or collapse tool card details", Category: "Session", Keybind: "Ctrl+O"},
+	{Name: "attach", Title: "Attach file or image", Description: "Attach local file/image to next prompt", Category: "Prompt", HasArgs: true},
+	{Name: "subagents", Title: "Subagent sessions", Description: "Inspect child/subagent sessions live", Category: "Agent"},
+	{Name: "keybinds", Title: "Keybindings", Description: "Remap TUI keyboard shortcuts", Category: "System"},
+	{Name: "mouse", Title: "Toggle mouse capture", Description: "Switch cell mouse vs native drag copy", Category: "System", Keybind: "Ctrl+L"},
 	{Name: "timeline", Title: "Jump to message", Description: "Jump to any turn in this session", Category: "Session"},
 	{Name: "find", Title: "Find in session", Description: "Search messages in current transcript", Category: "Session"},
 	{Name: "copy", Title: "Copy response", Description: "Copy last assistant response to clipboard", Category: "Session"},
@@ -373,7 +377,7 @@ func renderInfoModal(title, body, footer string, totalW int, pal Palette) string
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(pal.Primary).
 		Background(pal.BgPanel).
-		Padding(1, 2).
+		Padding(0, 2).
 		Width(modalW).
 		Render(tView + "\n\n" + bView + "\n\n" + fView)
 }

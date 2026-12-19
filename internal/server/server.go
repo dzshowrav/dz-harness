@@ -83,6 +83,7 @@ type Server struct {
 	machines     map[string]int64
 	permMu       sync.Mutex
 	pendingPerms map[string]*pendingPermission
+	pendingForms map[string][]map[string]any
 }
 
 // Start creates and starts listening on the HTTP v2 API server.
@@ -118,6 +119,7 @@ func Start(opts Options) (*Server, error) {
 		pairing:      map[string]int64{},
 		machines:     map[string]int64{},
 		pendingPerms: map[string]*pendingPermission{},
+		pendingForms: map[string][]map[string]any{},
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -702,7 +704,33 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/experimental/job", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		switch r.Method {
+		case http.MethodGet:
+			list, err := s.Opts.Store.ListJobs(r.URL.Query().Get("sessionID"))
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPost:
+			var body db.JobRecord
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			rec, err := s.Opts.Store.CreateJob(body)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, rec)
+		case http.MethodDelete:
+			id := r.URL.Query().Get("id")
+			_ = s.Opts.Store.DeleteJob(id)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
 	})
 
 	mux.HandleFunc("/api/experimental/machine", func(w http.ResponseWriter, r *http.Request) {
@@ -756,11 +784,21 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			dir := r.URL.Query().Get("directory")
 			proj := r.URL.Query().Get("project")
 			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-			topLevel := r.URL.Query().Get("parentID") == "null"
+			parentQ := r.URL.Query().Get("parentID")
+			topLevel := parentQ == "null"
 			list, err := s.Opts.Store.ListSessions(proj, dir, topLevel, limit)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
+			}
+			if parentQ != "" && parentQ != "null" {
+				filtered := make([]db.SessionInfo, 0)
+				for _, ses := range list {
+					if ses.ParentID != nil && *ses.ParentID == parentQ {
+						filtered = append(filtered, ses)
+					}
+				}
+				list = filtered
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"data": list, "cursor": map[string]any{"next": nil}})
 		case http.MethodPost:
@@ -881,6 +919,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				Text  string       `json:"text"`
 				Agent string       `json:"agent"`
 				Model *db.ModelRef `json:"model"`
+				Auto  *bool        `json:"auto"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -903,6 +942,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				ses.Agent = body.Agent
 				_ = s.Opts.Store.UpdateSession(sid, nil, nil, &body.Agent, nil)
 			}
+			autoApprove := true
+			if body.Auto != nil {
+				autoApprove = *body.Auto
+			}
 			_ = s.Opts.Store.AppendMessage(db.SessionMessage{
 				ID:        msgID,
 				SessionID: sid,
@@ -911,7 +954,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				Content:   []db.SessionPart{{Type: "text", Text: body.Text}},
 			})
 			created := time.Now().UnixMilli()
-			go s.runPromptLoop(ses, msgID, body.Text)
+			go s.runPromptLoopOpts(ses, msgID, body.Text, autoApprove)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"id":   msgID,
 				"time": map[string]any{"created": created},
@@ -993,8 +1036,57 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		case "compact", "context":
 			msgs, _ := s.Opts.Store.ListMessages(sid, false, 200)
 			writeJSON(w, http.StatusOK, map[string]any{"messages": len(msgs)})
-		case "permission", "form", "inbox":
-			writeJSON(w, http.StatusOK, []any{})
+		case "permission":
+			s.permMu.Lock()
+			out := []*pendingPermission{}
+			for _, p := range s.pendingPerms {
+				if p.SessionID == sid {
+					out = append(out, p)
+				}
+			}
+			s.permMu.Unlock()
+			writeJSON(w, http.StatusOK, out)
+		case "form":
+			if r.Method == http.MethodPost {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				s.permMu.Lock()
+				s.pendingForms[sid] = nil
+				s.permMu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "answer": body})
+				return
+			}
+			s.permMu.Lock()
+			forms := s.pendingForms[sid]
+			if forms == nil {
+				forms = []map[string]any{}
+			}
+			s.permMu.Unlock()
+			writeJSON(w, http.StatusOK, forms)
+		case "inbox":
+			switch r.Method {
+			case http.MethodPost:
+				var body struct {
+					Type     string `json:"type"`
+					Payload  string `json:"payload"`
+					Delivery string `json:"delivery"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				rec, err := s.Opts.Store.EnqueueInbox(db.InboxRecord{
+					SessionID: sid, Type: body.Type, Payload: body.Payload, Delivery: body.Delivery,
+				})
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, rec)
+			case http.MethodDelete:
+				_ = s.Opts.Store.DeleteInbox(sid, r.URL.Query().Get("id"))
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			default:
+				list, _ := s.Opts.Store.ListInbox(sid)
+				writeJSON(w, http.StatusOK, list)
+			}
 		default:
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 		}
@@ -1034,7 +1126,56 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	})
 }
 
+func (s *Server) requestToolPermission(ctx context.Context, ses *db.SessionInfo, action, resource string) bool {
+	pid, _, _, _ := s.Opts.Store.ResolveProjectID(ses.Location.Directory)
+	if s.Opts.Store.HasPermissionRule(pid, action, resource) {
+		return true
+	}
+	req := &pendingPermission{
+		ID:        db.NewID("prq"),
+		SessionID: ses.ID,
+		ProjectID: pid,
+		Action:    action,
+		Resource:  resource,
+		Reason:    "Tool execution requested by agent",
+		Created:   time.Now().UnixMilli(),
+		replyCh:   make(chan string, 1),
+	}
+	s.permMu.Lock()
+	s.pendingPerms[req.ID] = req
+	s.permMu.Unlock()
+	s.publish(Event{
+		Type:     "permission.requested",
+		Location: &db.LocationRef{Directory: ses.Location.Directory},
+		Data: map[string]any{
+			"id":        req.ID,
+			"sessionID": ses.ID,
+			"action":    action,
+			"resource":  resource,
+			"reason":    req.Reason,
+		},
+	})
+	select {
+	case dec := <-req.replyCh:
+		return dec == "once" || dec == "always"
+	case <-ctx.Done():
+		s.permMu.Lock()
+		delete(s.pendingPerms, req.ID)
+		s.permMu.Unlock()
+		return false
+	case <-time.After(2 * time.Minute):
+		s.permMu.Lock()
+		delete(s.pendingPerms, req.ID)
+		s.permMu.Unlock()
+		return false
+	}
+}
+
 func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
+	s.runPromptLoopOpts(ses, promptID, userText, true)
+}
+
+func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText string, autoApprove bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 	s.active[ses.ID] = cancel
@@ -1217,7 +1358,19 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 					"executed":           false,
 				},
 			})
-			out, meta, toolErr := tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
+			var out string
+			var meta map[string]any
+			var toolErr error
+			needsPerm := !autoApprove && (tc.Name == "shell" || tc.Name == "write" || tc.Name == "edit" || tc.Name == "patch")
+			if needsPerm {
+				resLabel, _ := json.Marshal(tc.Input)
+				if !s.requestToolPermission(ctx, ses, tc.Name, string(resLabel)) {
+					toolErr = fmt.Errorf("permission denied by user for %s", tc.Name)
+				}
+			}
+			if toolErr == nil {
+				out, meta, toolErr = tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
+			}
 			if toolErr == nil && tc.Name == "todowrite" {
 				if todos, ok := meta["todos"]; ok {
 					s.publish(Event{
@@ -1229,6 +1382,9 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 			}
 			if toolErr == nil && tc.Name == "question" {
 				if qs, ok := meta["questions"]; ok {
+					s.permMu.Lock()
+					s.pendingForms[ses.ID] = []map[string]any{{"id": tc.ID, "questions": qs}}
+					s.permMu.Unlock()
 					s.publish(Event{
 						Type:     "question.requested",
 						Location: loc,

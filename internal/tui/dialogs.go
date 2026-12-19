@@ -24,6 +24,10 @@ type diffLoadedMsg struct {
 	Err  string
 }
 
+type subagentsLoadedMsg struct {
+	Items []db.SessionInfo
+}
+
 type toastClearMsg struct {
 	ID int
 }
@@ -133,6 +137,25 @@ func (m *tuiModel) replyPermissionCmd(reqID, decision string) tea.Cmd {
 		}
 		_ = resp.Body.Close()
 		return actionResultMsg{Toast: "Permission: " + decision}
+	}
+}
+
+func (m *tuiModel) loadSubagentsCmd() tea.Cmd {
+	sid := m.sessionID
+	return func() tea.Msg {
+		if sid == "" {
+			return subagentsLoadedMsg{}
+		}
+		resp, err := m.opts.Endpoint.Do(http.MethodGet, "/api/session?parentID="+url.QueryEscape(sid)+"&limit=50", nil, nil)
+		if err != nil {
+			return subagentsLoadedMsg{}
+		}
+		defer resp.Body.Close()
+		var res struct {
+			Data []db.SessionInfo `json:"data"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&res)
+		return subagentsLoadedMsg{Items: res.Data}
 	}
 }
 
@@ -442,27 +465,18 @@ func copyToClipboard(text string) string {
 
 func buildHelpModalBody() string {
 	return strings.Join([]string{
-		"Keybinds:",
-		"  Tab           Cycle agent (Build / Plan)",
-		"  Ctrl+P        Command palette",
-		"  Ctrl+M        Switch model",
-		"  Ctrl+S        Switch session",
-		"  Ctrl+T        Switch theme (34 built-in)",
-		"  Ctrl+B        Toggle sidebar",
-		"  Ctrl+O        Expand/collapse tool output",
-		"  Alt+1..9      Switch open session tab",
-		"  ! (empty)     Toggle inline shell mode",
-		"  /             Open slash command autocomplete",
-		"  @             Mention files, agents, or skills",
-		"  Ctrl+C        Interrupt generation / Quit",
+		"Keybinds:  Tab agent · Ctrl+P palette · Ctrl+M model",
+		"  Ctrl+S sessions · Ctrl+T theme · Ctrl+B sidebar",
+		"  Ctrl+O tools · Ctrl+R fold think · Ctrl+L mouse",
+		"  Alt+1-9 tab · ! shell · / cmds · @ ref · Ctrl+C stop",
 		"",
-		"All Slash Commands (32):",
-		"  /new  /sessions  /models  /agents  /themes  /settings",
-		"  /connect  /mcps  /skills  /worktrees  /cd  /rename",
-		"  /fork  /compact  /undo  /redo  /diff  /tools",
-		"  /timeline  /find  /copy  /export  /variants  /sidebar",
-		"  /usage  /status  /debug  /reload  /pair  /clear",
-		"  /help  /exit",
+		"Slash Commands (36):",
+		"  /new /sessions /models /agents /themes /settings",
+		"  /connect /mcps /skills /worktrees /cd /rename",
+		"  /fork /compact /undo /redo /diff /tools /attach",
+		"  /subagents /keybinds /mouse /timeline /find /copy",
+		"  /export /variants /sidebar /usage /status /debug",
+		"  /reload /pair /clear /help /exit",
 	}, "\n")
 }
 

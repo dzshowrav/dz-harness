@@ -246,6 +246,7 @@ func (c *Client) completeOpenAI(
 		}
 		payload["tools"] = oaiTools
 	}
+	payload["include_reasoning"] = true
 
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
@@ -270,13 +271,34 @@ func (c *Client) completeOpenAI(
 
 	var res CompletionResult
 	tcAcc := map[int]*ToolCall{}
+	emit := func(kind, delta string) {
+		if delta == "" {
+			return
+		}
+		if kind == "reasoning" {
+			res.Reasoning += delta
+		} else {
+			res.Text += delta
+		}
+		if onDelta != nil {
+			onDelta(kind, delta)
+		}
+	}
+	splitter := newThinkSplitter(emit)
+
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	sawSSE := false
+	var rawNonSSE strings.Builder
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data: ") {
+			if !sawSSE && strings.TrimSpace(line) != "" {
+				rawNonSSE.WriteString(line)
+			}
 			continue
 		}
+		sawSSE = true
 		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
 			break
@@ -287,7 +309,12 @@ func (c *Client) completeOpenAI(
 				Delta        struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
-					ToolCalls        []struct {
+					Reasoning        string `json:"reasoning"`
+					ReasoningDetails []struct {
+						Text    string `json:"text"`
+						Summary string `json:"summary"`
+					} `json:"reasoning_details"`
+					ToolCalls []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
 						Function struct {
@@ -317,16 +344,20 @@ func (c *Client) completeOpenAI(
 			res.FinishReason = ch.FinishReason
 		}
 		if ch.Delta.ReasoningContent != "" {
-			res.Reasoning += ch.Delta.ReasoningContent
-			if onDelta != nil {
-				onDelta("reasoning", ch.Delta.ReasoningContent)
+			emit("reasoning", ch.Delta.ReasoningContent)
+		}
+		if ch.Delta.Reasoning != "" {
+			emit("reasoning", ch.Delta.Reasoning)
+		}
+		for _, rd := range ch.Delta.ReasoningDetails {
+			if rd.Text != "" {
+				emit("reasoning", rd.Text)
+			} else if rd.Summary != "" {
+				emit("reasoning", rd.Summary)
 			}
 		}
 		if ch.Delta.Content != "" {
-			res.Text += ch.Delta.Content
-			if onDelta != nil {
-				onDelta("text", ch.Delta.Content)
-			}
+			splitter.Push(ch.Delta.Content)
 		}
 		for _, tc := range ch.Delta.ToolCalls {
 			acc, ok := tcAcc[tc.Index]
@@ -342,6 +373,10 @@ func (c *Client) completeOpenAI(
 			}
 			acc.Raw += tc.Function.Arguments
 		}
+	}
+	splitter.Flush()
+	if !sawSSE && rawNonSSE.Len() > 0 {
+		parseOpenAINonSSE([]byte(rawNonSSE.String()), &res, emit)
 	}
 	if err := scanner.Err(); err != nil {
 		return res, err
@@ -411,6 +446,7 @@ func (c *Client) completeAnthropic(
 		"model":      modelID,
 		"max_tokens": 8192,
 		"messages":   antMsgs,
+		"stream":     true,
 	}
 	if sysPrompt != "" {
 		payload["system"] = sysPrompt
@@ -447,14 +483,19 @@ func (c *Client) completeAnthropic(
 		return CompletionResult{}, formatProviderError("anthropic", resp.StatusCode, errBody)
 	}
 
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		return parseAnthropicSSE(resp.Body, onDelta)
+	}
 	var parsed struct {
 		StopReason string `json:"stop_reason"`
 		Content    []struct {
-			Type  string         `json:"type"`
-			Text  string         `json:"text"`
-			ID    string         `json:"id"`
-			Name  string         `json:"name"`
-			Input map[string]any `json:"input"`
+			Type     string         `json:"type"`
+			Text     string         `json:"text"`
+			Thinking string         `json:"thinking"`
+			ID       string         `json:"id"`
+			Name     string         `json:"name"`
+			Input    map[string]any `json:"input"`
 		} `json:"content"`
 		Usage struct {
 			InputTokens  int64 `json:"input_tokens"`
@@ -477,9 +518,13 @@ func (c *Client) completeAnthropic(
 				onDelta("text", b.Text)
 			}
 		case "thinking":
-			res.Reasoning += b.Text
+			t := b.Thinking
+			if t == "" {
+				t = b.Text
+			}
+			res.Reasoning += t
 			if onDelta != nil {
-				onDelta("reasoning", b.Text)
+				onDelta("reasoning", t)
 			}
 		case "tool_use":
 			res.ToolCalls = append(res.ToolCalls, ToolCall{ID: b.ID, Name: b.Name, Input: b.Input})
@@ -552,6 +597,7 @@ func (c *Client) completeGemini(
 			Content      struct {
 				Parts []struct {
 					Text         string `json:"text"`
+					Thought      bool   `json:"thought"`
 					FunctionCall *struct {
 						Name string         `json:"name"`
 						Args map[string]any `json:"args"`
@@ -571,13 +617,28 @@ func (c *Client) completeGemini(
 		InputTokens:  parsed.UsageMetadata.PromptTokenCount,
 		OutputTokens: parsed.UsageMetadata.CandidatesTokenCount,
 	}
+	emit := func(kind, delta string) {
+		if delta == "" {
+			return
+		}
+		if kind == "reasoning" {
+			res.Reasoning += delta
+		} else {
+			res.Text += delta
+		}
+		if onDelta != nil {
+			onDelta(kind, delta)
+		}
+	}
+	splitter := newThinkSplitter(emit)
 	if len(parsed.Candidates) > 0 {
 		res.FinishReason = strings.ToLower(parsed.Candidates[0].FinishReason)
 		for idx, p := range parsed.Candidates[0].Content.Parts {
 			if p.Text != "" {
-				res.Text += p.Text
-				if onDelta != nil {
-					onDelta("text", p.Text)
+				if p.Thought {
+					emit("reasoning", p.Text)
+				} else {
+					splitter.Push(p.Text)
 				}
 			}
 			if p.FunctionCall != nil {
@@ -589,5 +650,268 @@ func (c *Client) completeGemini(
 			}
 		}
 	}
+	splitter.Flush()
 	return res, nil
+}
+
+// thinkSplitter separates inline <think>...</think> and <thought>...</thought> blocks
+// from streamed assistant text across arbitrary chunk boundaries.
+type thinkSplitter struct {
+	emit    func(kind, delta string)
+	inThink bool
+	closeTag string
+	buf     string
+}
+
+func newThinkSplitter(emit func(kind, delta string)) *thinkSplitter {
+	return &thinkSplitter{emit: emit}
+}
+
+func (ts *thinkSplitter) Push(chunk string) {
+	ts.buf += chunk
+	for len(ts.buf) > 0 {
+		if !ts.inThink {
+			idxThink := strings.Index(ts.buf, "<think>")
+			idxThought := strings.Index(ts.buf, "<thought>")
+			idx := -1
+			openLen := 0
+			closeTag := ""
+			if idxThink >= 0 && (idxThought < 0 || idxThink < idxThought) {
+				idx, openLen, closeTag = idxThink, len("<think>"), "</think>"
+			} else if idxThought >= 0 {
+				idx, openLen, closeTag = idxThought, len("<thought>"), "</thought>"
+			}
+			if idx >= 0 {
+				if idx > 0 {
+					ts.emit("text", ts.buf[:idx])
+				}
+				ts.buf = ts.buf[idx+openLen:]
+				ts.inThink = true
+				ts.closeTag = closeTag
+				continue
+			}
+			// Hold back a potential partial opening tag at the tail.
+			hold := partialTagTail(ts.buf, "<think>", "<thought>")
+			if hold > 0 {
+				if len(ts.buf) > hold {
+					ts.emit("text", ts.buf[:len(ts.buf)-hold])
+					ts.buf = ts.buf[len(ts.buf)-hold:]
+				}
+				return
+			}
+			ts.emit("text", ts.buf)
+			ts.buf = ""
+			return
+		}
+		idx := strings.Index(ts.buf, ts.closeTag)
+		if idx >= 0 {
+			if idx > 0 {
+				ts.emit("reasoning", ts.buf[:idx])
+			}
+			ts.buf = ts.buf[idx+len(ts.closeTag):]
+			ts.inThink = false
+			ts.closeTag = ""
+			continue
+		}
+		hold := partialTagTail(ts.buf, ts.closeTag)
+		if hold > 0 {
+			if len(ts.buf) > hold {
+				ts.emit("reasoning", ts.buf[:len(ts.buf)-hold])
+				ts.buf = ts.buf[len(ts.buf)-hold:]
+			}
+			return
+		}
+		ts.emit("reasoning", ts.buf)
+		ts.buf = ""
+		return
+	}
+}
+
+func (ts *thinkSplitter) Flush() {
+	if ts.buf == "" {
+		return
+	}
+	if ts.inThink {
+		ts.emit("reasoning", ts.buf)
+	} else {
+		ts.emit("text", ts.buf)
+	}
+	ts.buf = ""
+}
+
+func partialTagTail(s string, tags ...string) int {
+	maxHold := 0
+	for _, tag := range tags {
+		limit := len(tag) - 1
+		if limit > len(s) {
+			limit = len(s)
+		}
+		for n := limit; n >= 1; n-- {
+			if strings.HasSuffix(s, tag[:n]) {
+				if n > maxHold {
+					maxHold = n
+				}
+				break
+			}
+		}
+	}
+	return maxHold
+}
+
+func parseOpenAINonSSE(raw []byte, res *CompletionResult, emit func(kind, delta string)) {
+	var parsed struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+				ReasoningDetails []struct {
+					Text    string `json:"text"`
+					Summary string `json:"summary"`
+				} `json:"reasoning_details"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage *struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return
+	}
+	if parsed.Usage != nil {
+		res.InputTokens = parsed.Usage.PromptTokens
+		res.OutputTokens = parsed.Usage.CompletionTokens
+	}
+	if len(parsed.Choices) == 0 {
+		return
+	}
+	ch := parsed.Choices[0]
+	res.FinishReason = ch.FinishReason
+	if ch.Message.ReasoningContent != "" {
+		emit("reasoning", ch.Message.ReasoningContent)
+	}
+	if ch.Message.Reasoning != "" {
+		emit("reasoning", ch.Message.Reasoning)
+	}
+	for _, rd := range ch.Message.ReasoningDetails {
+		if rd.Text != "" {
+			emit("reasoning", rd.Text)
+		} else if rd.Summary != "" {
+			emit("reasoning", rd.Summary)
+		}
+	}
+	if ch.Message.Content != "" {
+		sp := newThinkSplitter(emit)
+		sp.Push(ch.Message.Content)
+		sp.Flush()
+	}
+	for _, tc := range ch.Message.ToolCalls {
+		var inp map[string]any
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &inp)
+		if inp == nil {
+			inp = map[string]any{}
+		}
+		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Input: inp, Raw: tc.Function.Arguments})
+	}
+}
+
+func parseAnthropicSSE(r io.Reader, onDelta func(kind, delta string)) (CompletionResult, error) {
+	var res CompletionResult
+	tcAcc := map[int]*ToolCall{}
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data: ")
+		var ev struct {
+			Type  string `json:"type"`
+			Index int    `json:"index"`
+			Delta struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				Thinking    string `json:"thinking"`
+				PartialJSON string `json:"partial_json"`
+				StopReason  string `json:"stop_reason"`
+			} `json:"delta"`
+			ContentBlock struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"content_block"`
+			Message struct {
+				Usage struct {
+					InputTokens int64 `json:"input_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+			Usage struct {
+				OutputTokens int64 `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(data), &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "message_start":
+			if ev.Message.Usage.InputTokens > 0 {
+				res.InputTokens = ev.Message.Usage.InputTokens
+			}
+		case "content_block_start":
+			if ev.ContentBlock.Type == "tool_use" {
+				tcAcc[ev.Index] = &ToolCall{ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name}
+			}
+		case "content_block_delta":
+			switch ev.Delta.Type {
+			case "thinking_delta":
+				if ev.Delta.Thinking != "" {
+					res.Reasoning += ev.Delta.Thinking
+					if onDelta != nil {
+						onDelta("reasoning", ev.Delta.Thinking)
+					}
+				}
+			case "text_delta":
+				if ev.Delta.Text != "" {
+					res.Text += ev.Delta.Text
+					if onDelta != nil {
+						onDelta("text", ev.Delta.Text)
+					}
+				}
+			case "input_json_delta":
+				if acc, ok := tcAcc[ev.Index]; ok {
+					acc.Raw += ev.Delta.PartialJSON
+				}
+			}
+		case "message_delta":
+			if ev.Delta.StopReason != "" {
+				res.FinishReason = ev.Delta.StopReason
+			}
+			if ev.Usage.OutputTokens > 0 {
+				res.OutputTokens = ev.Usage.OutputTokens
+			}
+		}
+	}
+	for i := 0; i < 64; i++ {
+		if tc, ok := tcAcc[i]; ok {
+			_ = json.Unmarshal([]byte(tc.Raw), &tc.Input)
+			if tc.Input == nil {
+				tc.Input = map[string]any{}
+			}
+			res.ToolCalls = append(res.ToolCalls, *tc)
+		}
+	}
+	if res.FinishReason == "" {
+		res.FinishReason = "end_turn"
+	}
+	return res, scanner.Err()
 }

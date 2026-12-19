@@ -555,3 +555,130 @@ func (s *Store) SavePermissionRule(projectID, action, resource string) (Permissi
 		Time:      TimeSpan{Created: now, Updated: now},
 	}, err
 }
+
+// HasPermissionRule reports whether an always-allow rule matches projectID, action, and resource.
+func (s *Store) HasPermissionRule(projectID, action, resource string) bool {
+	var count int
+	_ = s.SQL.QueryRow(`SELECT COUNT(1) FROM permission WHERE project_id = ? AND action = ? AND (resource = ? OR resource = '*')`,
+		projectID, action, resource).Scan(&count)
+	return count > 0
+}
+
+// JobRecord maps to the SQLite `job` table.
+type JobRecord struct {
+	NotificationID string   `json:"notificationID"`
+	ID             string   `json:"id"`
+	SessionID      string   `json:"sessionID"`
+	Kind           string   `json:"kind"`
+	Title          string   `json:"title,omitempty"`
+	Status         string   `json:"status"`
+	Output         string   `json:"output,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	Recovery       string   `json:"recovery"`
+	Time           TimeSpan `json:"time"`
+}
+
+func (s *Store) ListJobs(sessionID string) ([]JobRecord, error) {
+	q := `SELECT notification_id, id, session_id, kind, COALESCE(title, ''), status, COALESCE(output, ''), COALESCE(error, ''), recovery, time_created, time_updated FROM job`
+	var args []any
+	if sessionID != "" {
+		q += ` WHERE session_id = ?`
+		args = append(args, sessionID)
+	}
+	rows, err := s.SQL.Query(q+` ORDER BY time_updated DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []JobRecord{}
+	for rows.Next() {
+		var r JobRecord
+		if err := rows.Scan(&r.NotificationID, &r.ID, &r.SessionID, &r.Kind, &r.Title, &r.Status, &r.Output, &r.Error, &r.Recovery, &r.Time.Created, &r.Time.Updated); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateJob(j JobRecord) (JobRecord, error) {
+	if j.ID == "" {
+		j.ID = NewID("job")
+	}
+	if j.NotificationID == "" {
+		j.NotificationID = NewID("ntf")
+	}
+	if j.Kind == "" {
+		j.Kind = "task"
+	}
+	if j.Status == "" {
+		j.Status = "queued"
+	}
+	if j.Recovery == "" {
+		j.Recovery = "retry"
+	}
+	now := time.Now().UnixMilli()
+	j.Time = TimeSpan{Created: now, Updated: now}
+	_, err := s.SQL.Exec(`INSERT INTO job (notification_id, id, session_id, kind, title, status, output, error, recovery, time_created, time_updated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		j.NotificationID, j.ID, j.SessionID, j.Kind, nullableStr(j.Title), j.Status, nullableStr(j.Output), nullableStr(j.Error), j.Recovery, now, now)
+	return j, err
+}
+
+func (s *Store) DeleteJob(id string) error {
+	_, err := s.SQL.Exec(`DELETE FROM job WHERE id = ? OR notification_id = ?`, id, id)
+	return err
+}
+
+// InboxRecord maps to the SQLite `session_inbox` table.
+type InboxRecord struct {
+	ID        string `json:"id"`
+	SessionID string `json:"sessionID"`
+	Type      string `json:"type"`
+	Payload   string `json:"payload"`
+	Delivery  string `json:"delivery"`
+	Seq       int    `json:"enqueuedSeq"`
+	Created   int64  `json:"timeCreated"`
+}
+
+func (s *Store) ListInbox(sessionID string) ([]InboxRecord, error) {
+	rows, err := s.SQL.Query(`SELECT id, session_id, type, payload, delivery, enqueued_seq, time_created FROM session_inbox WHERE session_id = ? ORDER BY enqueued_seq ASC`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InboxRecord{}
+	for rows.Next() {
+		var r InboxRecord
+		if err := rows.Scan(&r.ID, &r.SessionID, &r.Type, &r.Payload, &r.Delivery, &r.Seq, &r.Created); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) EnqueueInbox(r InboxRecord) (InboxRecord, error) {
+	if r.ID == "" {
+		r.ID = NewID("inb")
+	}
+	if r.Type == "" {
+		r.Type = "prompt"
+	}
+	if r.Delivery == "" {
+		r.Delivery = "steer"
+	}
+	var maxSeq int
+	_ = s.SQL.QueryRow(`SELECT COALESCE(MAX(enqueued_seq), 0) FROM session_inbox WHERE session_id = ?`, r.SessionID).Scan(&maxSeq)
+	r.Seq = maxSeq + 1
+	r.Created = time.Now().UnixMilli()
+	_, err := s.SQL.Exec(`INSERT INTO session_inbox (id, session_id, type, payload, delivery, wake_on_restart, enqueued_seq, time_created)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+		r.ID, r.SessionID, r.Type, r.Payload, r.Delivery, r.Seq, r.Created)
+	return r, err
+}
+
+func (s *Store) DeleteInbox(sessionID, id string) error {
+	_, err := s.SQL.Exec(`DELETE FROM session_inbox WHERE session_id = ? AND id = ?`, sessionID, id)
+	return err
+}
