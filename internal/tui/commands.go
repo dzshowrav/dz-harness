@@ -107,7 +107,7 @@ var builtinSlashCommands = []slashCmd{
 	{Name: "find", Title: "Find in session", Description: "Search messages in current transcript", Category: "Session"},
 	{Name: "copy", Title: "Copy response", Description: "Copy last assistant response to clipboard", Category: "Session"},
 	{Name: "export", Title: "Export session", Description: "Export session transcript to JSON file", Category: "Session"},
-	{Name: "variants", Aliases: []string{"thinking", "effort"}, Title: "Thinking level", Description: "Pick reasoning effort (off/low/medium/high/xhigh/max)", Category: "Agent", Keybind: "Alt+T", HasArgs: true},
+	{Name: "variants", Aliases: []string{"thinking", "effort"}, Title: "Thinking level", Description: "Pick reasoning effort (off/low/medium/high/xhigh/max)", Category: "Agent", Keybind: "Alt+T"},
 	{Name: "sidebar", Title: "Toggle sidebar", Description: "Show or hide right info sidebar", Category: "Session", Keybind: "Ctrl+B"},
 	{Name: "usage", Title: "View usage", Description: "Inspect token usage and cost breakdown", Category: "Agent"},
 	{Name: "status", Title: "View status", Description: "Inspect server, model, auth & MCP status", Category: "System"},
