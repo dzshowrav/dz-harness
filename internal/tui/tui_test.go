@@ -440,4 +440,19 @@ func TestActivityPhaseTimerAndStepTray(t *testing.T) {
 	if m.trayHeight(m.mainPaneWidth()) != 0 {
 		t.Fatalf("expected stepTray to auto-hide when all steps finish and execution ends, got height %d", m.trayHeight(m.mainPaneWidth()))
 	}
+
+	// 7. Single animation loop guard: ensureAnimTickCmd schedules once and avoids duplicate concurrent chains
+	m.animations = true
+	if cmd := m.ensureAnimTickCmd(); cmd == nil || !m.animLoopActive {
+		t.Fatalf("expected first ensureAnimTickCmd to arm single animation loop")
+	}
+	if cmd := m.ensureAnimTickCmd(); cmd != nil {
+		t.Fatalf("expected second ensureAnimTickCmd to be a no-op while loop active")
+	}
+	m.Update(spinner.TickMsg{})
+	prevF := m.animFrame
+	m.Update(spinner.TickMsg{})
+	if m.animFrame != prevF {
+		t.Fatalf("expected spinner.TickMsg not to double-advance animFrame (%d -> %d)", prevF, m.animFrame)
+	}
 }

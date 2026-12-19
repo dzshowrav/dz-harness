@@ -254,10 +254,14 @@ func (m *tuiModel) trayLines(mainW int) []string {
 			sp = lipgloss.NewStyle().Foreground(m.pal.Primary).Background(m.pal.Bg).Render(arrow) + " "
 		}
 		stepStr := fmt.Sprintf("%d/%d steps", counts.Done, counts.Total)
+		stepCol := m.pal.Primary
 		if counts.allFinished() {
-			leftRendered = sp + lipgloss.NewStyle().Foreground(m.pal.Success).Background(m.pal.Bg).Bold(true).Render(stepStr)
+			stepCol = m.pal.Success
+		}
+		if m.busy {
+			leftRendered = sp + renderShimmerText(stepStr, m.animFrame, stepCol, lipgloss.Color("#ffffff"), m.animations)
 		} else {
-			leftRendered = sp + lipgloss.NewStyle().Foreground(m.pal.Primary).Background(m.pal.Bg).Bold(true).Render(stepStr)
+			leftRendered = sp + lipgloss.NewStyle().Foreground(stepCol).Background(m.pal.Bg).Bold(true).Render(stepStr)
 		}
 		if note := counts.skippedNote(); note != "" && mainW >= 46 {
 			noteCol := m.pal.Warning

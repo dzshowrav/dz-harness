@@ -204,6 +204,7 @@ type tuiModel struct {
 	renderMarkdown bool
 	expandTools    bool
 	animFrame      int
+	animLoopActive bool
 	toastStart     time.Time
 	streamStart    time.Time
 	streamChars    int
@@ -424,13 +425,25 @@ func Run(ctx context.Context, opts Options) error {
 }
 
 func (m *tuiModel) animTickCmd() tea.Cmd {
-	d := 80 * time.Millisecond
+	d := 75 * time.Millisecond
 	if !m.busy && m.toastText == "" {
-		d = 220 * time.Millisecond
+		if len(m.entries) == 0 {
+			d = 110 * time.Millisecond
+		} else {
+			d = 220 * time.Millisecond
+		}
 	}
 	return tea.Tick(d, func(time.Time) tea.Msg {
 		return animTickMsg{}
 	})
+}
+
+func (m *tuiModel) ensureAnimTickCmd() tea.Cmd {
+	if !m.animations || m.animLoopActive {
+		return nil
+	}
+	m.animLoopActive = true
+	return m.animTickCmd()
 }
 
 func (m *tuiModel) Init() tea.Cmd {
@@ -441,8 +454,8 @@ func (m *tuiModel) Init() tea.Cmd {
 		m.loadExtrasCmd(),
 		m.listenSSECmd(),
 	}
-	if m.animations {
-		cmds = append(cmds, m.animTickCmd())
+	if cmd := m.ensureAnimTickCmd(); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
 	if m.mouseEnabled {
 		cmds = append(cmds, tea.EnableMouseCellMotion)
@@ -721,8 +734,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
-		if m.busy {
-			m.animFrame++
+		if m.busy && !m.animations {
 			if m.trayHeight(m.mainPaneWidth()) != m.lastTrayH {
 				m.resizeLayout()
 			}
@@ -733,6 +745,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case animTickMsg:
 		if m.animations {
 			m.animFrame++
+			m.animLoopActive = true
 			if m.busy || len(m.entries) == 0 {
 				if m.trayHeight(m.mainPaneWidth()) != m.lastTrayH {
 					m.resizeLayout()
@@ -740,6 +753,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refreshViewport()
 			}
 			cmds = append(cmds, m.animTickCmd())
+		} else {
+			m.animLoopActive = false
 		}
 
 	case diffLoadedMsg:
@@ -1313,8 +1328,8 @@ func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
 	m.resizeLayout()
 	m.refreshViewport()
 	*cmds = append(*cmds, m.sendPromptCmd(fullText, imgs...))
-	if m.animations {
-		*cmds = append(*cmds, m.animTickCmd())
+	if cmd := m.ensureAnimTickCmd(); cmd != nil {
+		*cmds = append(*cmds, cmd)
 	}
 }
 
@@ -2603,8 +2618,8 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.animations = !m.animations
 				m.saveCLISetting("animations", m.animations)
 				m.openOverlay(overlaySettings)
-				if m.animations {
-					*cmds = append(*cmds, m.animTickCmd())
+				if cmd := m.ensureAnimTickCmd(); cmd != nil {
+					*cmds = append(*cmds, cmd)
 				}
 			case "spinner":
 				names := SpinnerNames()
