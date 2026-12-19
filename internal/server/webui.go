@@ -110,6 +110,7 @@ func webUIHTML(ver, srvURL string) string {
       <button data-tab="diff" onclick="showTab('diff')">Diff</button>
       <button data-tab="files" onclick="showTab('files')">Files</button>
       <button data-tab="todos" onclick="showTab('todos')">Todos</button>
+      <button data-tab="memory" onclick="showTab('memory')">Memory</button>
       <button data-tab="terminal" onclick="showTab('terminal')">Terminal</button>
       <button data-tab="lsp" onclick="showTab('lsp')">LSP</button>
       <button data-tab="providers" onclick="showTab('providers')">Providers</button>
@@ -126,6 +127,27 @@ func webUIHTML(ver, srvURL string) string {
     </section>
     <section class="pane" id="pane-todos">
       <div class="card"><h4>Session Tasks</h4><div id="todoList">No todos yet.</div></div>
+    </section>
+    <section class="pane" id="pane-memory">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
+        <input id="memQuery" placeholder="Search persistent memories (BM25)..." style="flex:1;min-width:160px;" oninput="loadMemory()"/>
+        <select id="memScope" onchange="loadMemory()"><option value="all">All</option><option value="project">Project</option><option value="global">Global</option></select>
+        <button onclick="cleanupMemory()">Cleanup</button>
+        <button onclick="exportMemory()">Export</button>
+        <span id="memStats" style="font-size:11px;color:var(--muted);"></span>
+      </div>
+      <div class="card">
+        <h4>+ Add Permanent Memory</h4>
+        <div style="display:grid;gap:6px;">
+          <textarea id="memText" rows="2" placeholder="Store architecture decision, user preference, or fact..."></textarea>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input id="memTags" placeholder="tags (comma-separated)" style="flex:1;"/>
+            <select id="memNewScope"><option value="project">Project</option><option value="global">Global</option></select>
+            <button class="primary" onclick="addMemory()">Save Memory</button>
+          </div>
+        </div>
+      </div>
+      <div id="memList" style="display:grid;gap:8px;"></div>
     </section>
     <section class="pane" id="pane-terminal">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
@@ -196,6 +218,7 @@ function showTab(name) {
   if (name === 'diff') loadDiff();
   if (name === 'files') loadFiles();
   if (name === 'todos') loadTodos();
+  if (name === 'memory') loadMemory();
   if (name === 'terminal') { if (!curPty) startTerm(false); }
   if (name === 'lsp') loadLSP();
   if (name === 'providers') loadProviders();
@@ -450,6 +473,48 @@ async function loadLSP() {
   const aLines = (act.clients||[]).map(c => '  warm PID ' + c.pid + ' • ' + c.serverID + ' • open=' + c.openFiles);
   document.getElementById('lspServers').textContent = sLines.join('\n') + (aLines.length ? '\n\nActive warm sessions:\n' + aLines.join('\n') : '\n\nActive warm sessions: none yet');
   document.getElementById('lspDiags').textContent = (diags||[]).length ? diags.map(d => '[' + d.source + '] ' + d.severity + ' ' + d.file + (d.line?':'+d.line:'') + ' — ' + d.message).join('\n') : '✓ No diagnostics reported';
+}
+async function loadMemory() {
+  const q = document.getElementById('memQuery').value.trim();
+  const scope = document.getElementById('memScope').value || 'all';
+  const [stats, data] = await Promise.all([
+    api('/api/memory/stats').catch(() => ({total:0,project:0,global:0,links:0})),
+    q ? api('/api/memory/query', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query:q, scope, k:50})}).catch(() => ({results:[]}))
+      : api('/api/memory?scope=' + encodeURIComponent(scope)).catch(() => ({memories:[]})),
+  ]);
+  document.getElementById('memStats').textContent = stats.total + ' total · ' + stats.project + ' proj · ' + stats.global + ' glob · ' + stats.links + ' links';
+  const items = q ? (data.results || []) : (data.memories || []);
+  const el = document.getElementById('memList');
+  if (!items.length) { el.innerHTML = '<div class="card" style="color:var(--muted);">No memories stored yet.</div>'; return; }
+  el.innerHTML = items.map(m =>
+    '<div class="card"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">' +
+    '<span style="font-size:11px;color:var(--accent);">[' + esc(m.scope) + '] ' + (m.tags||[]).map(t=>'#'+esc(t)).join(' ') + (m.linkCount?' ⇄'+m.linkCount:'') + '</span>' +
+    '<button onclick="delMemory(\'' + esc(m.id) + '\')">Delete</button></div>' +
+    '<div style="white-space:pre-wrap;margin-top:6px;font-size:13px;">' + esc(m.content) + '</div></div>'
+  ).join('');
+}
+async function addMemory() {
+  const content = document.getElementById('memText').value.trim();
+  if (!content) return;
+  const tags = document.getElementById('memTags').value.split(',').map(s=>s.trim()).filter(Boolean);
+  const scope = document.getElementById('memNewScope').value || 'project';
+  await api('/api/memory', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({content, tags, scope})});
+  document.getElementById('memText').value = '';
+  document.getElementById('memTags').value = '';
+  loadMemory();
+}
+async function delMemory(id) {
+  await fetch('/api/memory/' + encodeURIComponent(id), {method:'DELETE'});
+  loadMemory();
+}
+async function cleanupMemory() {
+  await api('/api/memory/cleanup', {method:'POST'});
+  loadMemory();
+}
+async function exportMemory() {
+  const bundle = await api('/api/memory/export');
+  const blob = new Blob([JSON.stringify(bundle, null, 2)], {type:'application/json'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'dz-harness-memory.json'; a.click();
 }
 document.getElementById('prompt').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }

@@ -206,7 +206,7 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		spin:        spinner.New(),
 		commands:    []commandItem{{Name: "deploy", Description: "Deploy app"}},
 	}
-	wantTotal := len(builtinSlashCommands) + 1 // 38 built-in + 1 custom
+	wantTotal := len(builtinSlashCommands) + 1 // 39 built-in + 1 custom
 
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 44})
 	home := m.View()
@@ -214,14 +214,14 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		t.Fatalf("expected clean home screen without Quick Shortcuts card; got:\n%s", home)
 	}
 
-	// Tall terminal keeps the floating popup compact (8 rows) while keeping all 39 commands scrollable
+	// Tall terminal keeps the floating popup compact (8 rows) while keeping all 40 commands scrollable
 	m.input.SetValue("/")
 	m.syncAutocomplete()
 	if len(m.acItems) != wantTotal {
 		t.Fatalf("expected %d slash commands, got %d", wantTotal, len(m.acItems))
 	}
 	tallView := m.View()
-	if !strings.Contains(tallView, "Slash Commands (1–8 of 39) ▼") || !strings.Contains(tallView, "1/39") {
+	if !strings.Contains(tallView, "Slash Commands (1–8 of 40) ▼") || !strings.Contains(tallView, "1/40") {
 		t.Fatalf("expected compact 8-row slash popup header & counter on tall screen; got:\n%s", tallView)
 	}
 	// Sidebar remains intact when slash popup opens on wide terminal
@@ -232,15 +232,15 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 	// Short terminal scrolls cleanly and reaches the last command (/deploy)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	shortView := m.View()
-	if !strings.Contains(shortView, "of 39) ▼") || !strings.Contains(shortView, "1/39") {
-		t.Fatalf("expected scroll indicator 'of 39) ▼' on 80x24 screen; got:\n%s", shortView)
+	if !strings.Contains(shortView, "of 40) ▼") || !strings.Contains(shortView, "1/40") {
+		t.Fatalf("expected scroll indicator 'of 40) ▼' on 80x24 screen; got:\n%s", shortView)
 	}
 	for i := 0; i < 6; i++ {
 		m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
 	}
 	endView := m.View()
-	if !strings.Contains(endView, "39/39") || !strings.Contains(endView, "▲") || !strings.Contains(endView, "/deploy") || !strings.Contains(endView, "/exit") {
-		t.Fatalf("expected PgDown to reach last commands (/exit, /deploy, 39/39, ▲); got:\n%s", endView)
+	if !strings.Contains(endView, "40/40") || !strings.Contains(endView, "▲") || !strings.Contains(endView, "/deploy") || !strings.Contains(endView, "/exit") {
+		t.Fatalf("expected PgDown to reach last commands (/exit, /deploy, 40/40, ▲); got:\n%s", endView)
 	}
 
 	// Typing filters and resets selection index
@@ -249,13 +249,13 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		t.Fatalf("expected acIndex reset to 0 after typing filter char, got %d", m.acIndex)
 	}
 
-	// Ctrl+P Command Palette also includes all 39 commands with counter
+	// Ctrl+P Command Palette also includes all 40 commands with counter
 	m.input.SetValue("")
 	m.syncAutocomplete()
 	m.openOverlay(overlayCommands)
 	palView := m.View()
-	if !strings.Contains(palView, "of 39)") || !strings.Contains(palView, "1/39") {
-		t.Fatalf("expected command palette to show all 39 commands counter; got:\n%s", palView)
+	if !strings.Contains(palView, "of 40)") || !strings.Contains(palView, "1/40") {
+		t.Fatalf("expected command palette to show all 40 commands counter; got:\n%s", palView)
 	}
 }
 

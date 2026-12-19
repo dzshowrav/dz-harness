@@ -497,4 +497,31 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"tools"`) {
 		t.Fatalf("/api/mcp/tools failed: %d %s", resp.StatusCode, string(raw))
 	}
+
+	// Built-in permanent agentmemory appears in /api/mcp & supports full HTTP CRUD/query/link/stats/export
+	resp, raw = doReq(http.MethodGet, "/api/mcp?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"agentmemory"`) || !strings.Contains(string(raw), `"builtin"`) {
+		t.Fatalf("expected built-in agentmemory in /api/mcp; got %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodPost, "/api/memory?directory="+url.QueryEscape(work), map[string]any{
+		"content": "Uses modernc pure Go SQLite database",
+		"tags":    []string{"db", "go"},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("POST /api/memory failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var m1 db.MemoryEntry
+	_ = json.Unmarshal(raw, &m1)
+	resp, raw = doReq(http.MethodPost, "/api/memory/query?directory="+url.QueryEscape(work), map[string]any{"query": "SQLite"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), m1.ID) {
+		t.Fatalf("POST /api/memory/query failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/memory/stats?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"total":1`) {
+		t.Fatalf("GET /api/memory/stats failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodDelete, "/api/memory/"+m1.ID, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("DELETE /api/memory failed: %d %s", resp.StatusCode, string(raw))
+	}
 }

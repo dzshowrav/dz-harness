@@ -137,11 +137,19 @@ func TestHelpAndVersionParity(t *testing.T) {
 				}
 				return
 			}
-			// dz-harness extends `pair` with managed Cloudflare Tunnel (--status, --stop).
+			// dz-harness extends `pair` (Cloudflare Tunnel) and `mcp` (built-in agentmemory serve-memory).
 			if name == "pair --help" {
 				for _, want := range []string{"--remote", "--status", "--stop", "Cloudflare Tunnel"} {
 					if !strings.Contains(dzOut, want) {
 						t.Fatalf("expected %q in pair --help; got:\n%s", want, dzOut)
+					}
+				}
+				return
+			}
+			if name == "mcp --help" {
+				for _, want := range []string{"list", "add", "auth", "logout", "serve-memory"} {
+					if !strings.Contains(dzOut, want) {
+						t.Fatalf("expected %q in mcp --help; got:\n%s", want, dzOut)
 					}
 				}
 				return
@@ -381,6 +389,13 @@ func TestDifferentialLiveServerCommands(t *testing.T) {
 			dzOut = strings.ReplaceAll(dzOut, tmpDZ, "$TEST_HOME")
 			if origCode != dzCode {
 				t.Fatalf("exit mismatch for %v: dz=%d orig=%d\ndzErr=%s\norigErr=%s", baseArgs, dzCode, origCode, dzErr, origErr)
+			}
+			// dz-harness includes built-in permanent agentmemory MCP server.
+			if len(baseArgs) == 2 && baseArgs[0] == "mcp" && baseArgs[1] == "list" {
+				if !strings.Contains(dzOut, "agentmemory") || !strings.Contains(dzOut, "connected") {
+					t.Fatalf("expected built-in agentmemory connected in mcp list; got:\n%s", dzOut)
+				}
+				return
 			}
 			if origOut != dzOut {
 				t.Fatalf("stdout mismatch for %v:\n--- DZ ---\n%s\n--- ORIG ---\n%s", baseArgs, dzOut, origOut)

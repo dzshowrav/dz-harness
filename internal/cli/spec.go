@@ -345,6 +345,15 @@ func BuildRootSpec() *CommandSpec {
 						},
 						Handler: handleMCPLogout,
 					},
+					{
+						Name:          "serve-memory",
+						Description:   "Run the built-in permanent agentmemory MCP server over stdio",
+						HasStandalone: true,
+						Flags: []FlagSpec{
+							{Name: "directory", Kind: FlagString, Description: "Workspace directory for project-scoped memory isolation"},
+						},
+						Handler: handleMCPServeMemory,
+					},
 				},
 			},
 			{

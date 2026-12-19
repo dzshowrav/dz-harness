@@ -22,6 +22,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/mcp"
+	"github.com/dzshowrav/dz-harness/internal/memory"
 	"github.com/dzshowrav/dz-harness/internal/paths"
 	"github.com/dzshowrav/dz-harness/internal/plugin"
 	"github.com/dzshowrav/dz-harness/internal/runner"
@@ -1354,6 +1355,24 @@ func handleAuthImport(ctx *ParsedContext) int {
 			msg += fmt.Sprintf(", skipped %d already present", skipped)
 		}
 		fmt.Fprintln(os.Stderr, msg)
+		return 0
+	})
+}
+
+func handleMCPServeMemory(ctx *ParsedContext) int {
+	return withStore(func(g paths.Global, store *db.Store) int {
+		dir := ctx.FlagString("directory")
+		if dir == "" {
+			dir, _ = os.Getwd()
+		}
+		pid, _, _, err := store.ResolveProjectID(dir)
+		if err != nil || pid == "" {
+			pid = "global"
+		}
+		if err := memory.ServeMCPStdio(context.Background(), store, pid, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 		return 0
 	})
 }

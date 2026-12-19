@@ -422,6 +422,28 @@ func (s *Store) migrate() error {
 			revision integer NOT NULL,
 			CONSTRAINT space_pk PRIMARY KEY(space, key)
 		);`,
+		`CREATE TABLE IF NOT EXISTS agent_memory (
+			id text PRIMARY KEY,
+			project_id text NOT NULL,
+			scope text NOT NULL DEFAULT 'project',
+			content text NOT NULL,
+			tags_json text NOT NULL DEFAULT '[]',
+			metadata_json text NOT NULL DEFAULT '{}',
+			created_at integer NOT NULL,
+			updated_at integer NOT NULL,
+			accessed_at integer NOT NULL,
+			access_count integer NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_agent_memory_project ON agent_memory(project_id, scope);`,
+		`CREATE TABLE IF NOT EXISTS agent_memory_link (
+			source_id text NOT NULL,
+			target_id text NOT NULL,
+			link_type text NOT NULL DEFAULT 'related',
+			created_at integer NOT NULL,
+			PRIMARY KEY (source_id, target_id, link_type),
+			CONSTRAINT fk_mem_link_src FOREIGN KEY (source_id) REFERENCES agent_memory(id) ON DELETE CASCADE,
+			CONSTRAINT fk_mem_link_dst FOREIGN KEY (target_id) REFERENCES agent_memory(id) ON DELETE CASCADE
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.SQL.Exec(stmt); err != nil {

@@ -460,6 +460,14 @@ func TestPromptHistoryUndoAndImagePreview(t *testing.T) {
 	if !strings.Contains(stripANSI(renderScrollLockBadge(60, paletteForTheme("opencode"))), "Latest") {
 		t.Fatalf("expected scroll-lock badge text")
 	}
+	// Built-in AgentMemory modal rendering
+	m.memScope = "all"
+	m.memItems = []db.MemoryEntry{{ID: "mem_1", Scope: "project", Content: "Uses Bubble Tea", Tags: []string{"ui"}, LinkCount: 1}}
+	m.memStats = db.MemoryStatsInfo{Total: 1, Project: 1, Links: 1}
+	memView := stripANSI(m.renderMemoryModal())
+	if !strings.Contains(memView, "AgentMemory (Built-in Permanent)") || !strings.Contains(memView, "Uses Bubble Tea") {
+		t.Fatalf("unexpected memory modal render:\n%s", memView)
+	}
 }
 
 func lipglossWidth(s string) int {

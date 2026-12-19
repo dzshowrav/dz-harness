@@ -103,6 +103,7 @@ var builtinSlashCommands = []slashCmd{
 	{Name: "subagents", Title: "Subagent sessions", Description: "Inspect child/subagent sessions live", Category: "Agent"},
 	{Name: "terminal", Aliases: []string{"pty", "term", "console"}, Title: "Interactive terminal", Description: "Open raw /dev/ptmx interactive shell modal", Category: "System", Keybind: "Alt+X"},
 	{Name: "lsp", Title: "LSP status", Description: "Inspect warm LSP servers & diagnostics", Category: "Agent"},
+	{Name: "memory", Aliases: []string{"mem", "memories"}, Title: "AgentMemory", Description: "Browse, search & manage built-in persistent memories", Category: "Agent"},
 	{Name: "keybinds", Title: "Keybindings", Description: "Remap TUI keyboard shortcuts", Category: "System"},
 	{Name: "mouse", Title: "Toggle mouse capture", Description: "Switch cell mouse vs native drag copy", Category: "System", Keybind: "Ctrl+L"},
 	{Name: "timeline", Title: "Jump to message", Description: "Jump to any turn in this session", Category: "Session"},

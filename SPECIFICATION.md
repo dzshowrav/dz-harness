@@ -3,7 +3,7 @@
 ## 1. Overview
 - **Brand**: **DZ HARNESS** (`dz-harness`)
 - **Runtime**: Pure Go (`go1.27.5 android/arm64`, `CGO_ENABLED=0`) single static binary (`~15 MB`), 100% offline-capable (zero external CDNs).
-- **Storage**: `modernc.org/sqlite` implementing all 34 SQLite tables (`opencode.db`) with WAL mode and foreign keys.
+- **Storage**: `modernc.org/sqlite` implementing all 36 SQLite tables (`opencode.db`, incl. permanent `agent_memory` + `agent_memory_link`) with WAL mode and foreign keys.
 
 ## 2. Core Subsystems
 - **CLI Engine** (`cmd/dz-harness/`, `internal/cli/`): 55+ commands/subcommands, 6 static shell completions, `cloudflared` tunnel support on `pair --remote`.

@@ -69,6 +69,7 @@ const (
 	overlayVariants
 	overlayTerminal
 	overlayLSP
+	overlayMemory
 )
 
 type animTickMsg struct{}
@@ -229,6 +230,13 @@ type tuiModel struct {
 	pinnedSessions    map[string]bool
 	pinnedModels      map[string]bool
 	sessionRenameID   string
+	autoMemory        bool
+	memItems          []db.MemoryEntry
+	memStats          db.MemoryStatsInfo
+	memScope          string
+	memQuery          string
+	memInputMode      string
+	memInput          textinput.Model
 	subagents         []db.SessionInfo
 
 	eventCh chan tea.Msg
@@ -286,6 +294,16 @@ func Run(ctx context.Context, opts Options) error {
 	ptyIn.Placeholder = "shell command (Enter run, Ctrl+C interrupt)..."
 	ptyIn.Prompt = ""
 	ptyIn.TextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#e6edf3"))
+
+	memIn := textinput.New()
+	memIn.Placeholder = "Type memory..."
+	memIn.Prompt = "> "
+	memIn.TextStyle = lipgloss.NewStyle().Foreground(pal.Text)
+
+	autoMemory := true
+	if v, ok := cliCfg["autoMemory"].(bool); ok {
+		autoMemory = v
+	}
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -362,6 +380,9 @@ func Run(ctx context.Context, opts Options) error {
 		keybinds:       keybinds,
 		pinnedSessions: loadStringSet(cliCfg, "pinnedSessions"),
 		pinnedModels:   loadStringSet(cliCfg, "pinnedModels"),
+		autoMemory:     autoMemory,
+		memScope:       "all",
+		memInput:       memIn,
 		animations:     animations,
 		spinnerStyle:   spinnerStyle,
 		sound:          sound,
@@ -721,6 +742,37 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Err != "" {
 			cmds = append(cmds, m.setToast("LSP: "+msg.Err))
 		}
+
+	case memoryLoadedMsg:
+		if msg.Err != "" {
+			cmds = append(cmds, m.setToast("Memory: "+msg.Err))
+		} else {
+			m.memItems = msg.Items
+			m.memStats = msg.Stats
+		}
+
+	case memoryLinksMsg:
+		var lines []string
+		lines = append(lines, "ID:    "+msg.Entry.ID)
+		lines = append(lines, "Scope: "+msg.Entry.Scope)
+		if len(msg.Entry.Tags) > 0 {
+			lines = append(lines, "Tags:  "+strings.Join(msg.Entry.Tags, ", "))
+		}
+		lines = append(lines, "", msg.Entry.Content, "")
+		if len(msg.Links) == 0 {
+			lines = append(lines, "Links: (none)")
+		} else {
+			lines = append(lines, fmt.Sprintf("Links (%d):", len(msg.Links)))
+			for _, l := range msg.Links {
+				lines = append(lines, fmt.Sprintf("  [%s/%s] %s — %s", l.LinkType, l.Direction, l.OtherID, l.OtherText))
+			}
+		}
+		m.infoModal = infoDialogState{
+			Title:  "Memory Details",
+			Body:   strings.Join(lines, "\n"),
+			Footer: "Esc close",
+		}
+		m.overlay = overlayInfo
 
 	case loadedDataMsg:
 		m.models = msg.Models
@@ -1638,6 +1690,11 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 	case "lsp":
 		m.overlay = overlayLSP
 		*cmds = append(*cmds, m.loadLSPStatusCmd())
+	case "memory", "mem", "memories":
+		m.memInputMode = ""
+		m.overlayIndex = 0
+		m.overlay = overlayMemory
+		*cmds = append(*cmds, m.loadMemoryCmd())
 	case "keybinds":
 		m.keybindEdit = ""
 		m.openOverlay(overlayKeybinds)
@@ -1941,6 +1998,7 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			{Label: "Sidebar", Hint: fmt.Sprintf("%v", m.sidebar), Value: "sidebar"},
 			{Label: "Thinking display", Hint: fmt.Sprintf("%v", m.thinking), Value: "thinking"},
 			{Label: "Thinking level", Hint: m.currentVariantLabel(), Value: "variant"},
+			{Label: "Auto memory recall", Hint: fmt.Sprintf("%v", m.autoMemory), Value: "autoMemory"},
 			{Label: "Mouse capture", Hint: fmt.Sprintf("%v", m.mouseEnabled), Value: "mouse"},
 			{Label: "Keybindings", Hint: "customize", Value: "keybinds"},
 			{Label: "Auto-approve permissions", Hint: fmt.Sprintf("%v", m.opts.Auto), Value: "auto"},
@@ -2123,6 +2181,9 @@ func (m *tuiModel) overlayItems() []overlayItem {
 func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 	if m.overlay == overlayTerminal {
 		return m.handleTerminalKey(msg, cmds)
+	}
+	if m.overlay == overlayMemory {
+		return m.handleMemoryKey(msg, cmds)
 	}
 	if m.overlay == overlayLSP {
 		switch msg.String() {
@@ -2467,6 +2528,10 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			case "variant":
 				m.openOverlay(overlayVariants)
 				return textinput.Blink
+			case "autoMemory":
+				m.autoMemory = !m.autoMemory
+				m.saveCLISetting("autoMemory", m.autoMemory)
+				m.openOverlay(overlaySettings)
 			case "mouse":
 				m.mouseEnabled = !m.mouseEnabled
 				m.saveCLISetting("mouse", m.mouseEnabled)
@@ -3111,6 +3176,9 @@ func (m *tuiModel) renderSidebar(w, h int) string {
 func (m *tuiModel) renderOverlay() string {
 	if m.overlay == overlayTerminal {
 		return m.renderTerminalModal()
+	}
+	if m.overlay == overlayMemory {
+		return m.renderMemoryModal()
 	}
 	if m.overlay == overlayLSP {
 		return m.renderLSPModal()

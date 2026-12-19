@@ -25,6 +25,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/lsp"
 	"github.com/dzshowrav/dz-harness/internal/mcp"
+	"github.com/dzshowrav/dz-harness/internal/memory"
 	"github.com/dzshowrav/dz-harness/internal/models"
 	"github.com/dzshowrav/dz-harness/internal/paths"
 	"github.com/dzshowrav/dz-harness/internal/plugin"
@@ -253,6 +254,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func (s *Server) registerRoutes(mux *http.ServeMux) {
 	s.registerExtendedRoutes(mux)
+	s.registerMemoryRoutes(mux)
 
 	mux.HandleFunc("/openapi.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -613,9 +615,17 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/mcp", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
 		cfg := config.MergedConfig(s.Opts.Global, dir)
+		entries := []mcp.ServerEntry{
+			{
+				Name:   "agentmemory",
+				Type:   "builtin",
+				Status: mcp.ServerStatus{Status: "connected"},
+			},
+		}
+		entries = append(entries, mcp.ListFromConfig(cfg)...)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"location": db.LocationRef{Directory: dir},
-			"data":     mcp.ListFromConfig(cfg),
+			"data":     entries,
 		})
 	})
 
@@ -1643,6 +1653,18 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	if extraSystem != "" {
 		msgs = append(msgs, provider.Message{Role: "system", Content: extraSystem})
 	}
+	// Auto-recall relevant persistent memories (built-in agentmemory, enabled by default unless cli.json sets autoMemory: false).
+	autoMem := true
+	if cliErr == nil {
+		if v, ok := cliCfg["autoMemory"].(bool); ok {
+			autoMem = v
+		}
+	}
+	if autoMem && ses.ParentID == nil {
+		if memCtx := memory.FormatRecallContext(s.Opts.Store, ses.ProjectID, userText, 5); memCtx != "" {
+			msgs = append(msgs, provider.Message{Role: "system", Content: memCtx})
+		}
+	}
 	if len(msgs) == 0 || msgs[len(msgs)-1].Role != "user" {
 		msgs = append(msgs, provider.Message{Role: "user", Content: userText, Images: images})
 	} else {
@@ -1672,7 +1694,7 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 		}
 	}
 
-	toolSpecs := tools.Specs()
+	toolSpecs := append(tools.Specs(), memory.Specs()...)
 	customTools := map[string]plugin.CustomToolSpec{}
 	for _, ct := range plugin.DiscoverCustomTools(ctx, s.Opts.Global.Config, ses.Location.Directory) {
 		customTools[ct.Name] = ct
@@ -1865,7 +1887,9 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 						tc.Input = td.Input
 					}
 					t0 := time.Now()
-					if ct, isCustom := customTools[tc.Name]; isCustom {
+					if memory.IsMemoryTool(tc.Name) {
+						out, meta, toolErr = memory.Execute(s.Opts.Store, ses.ProjectID, tc.Name, tc.Input)
+					} else if ct, isCustom := customTools[tc.Name]; isCustom {
 						out, toolErr = plugin.ExecuteCustomTool(ctx, ct, ses.Location.Directory, tc.Input)
 					} else if mb, isMCP := mcpTools[tc.Name]; isMCP {
 						out, toolErr = mcp.CallTool(ctx, mb.entry, mb.tool, tc.Input)
