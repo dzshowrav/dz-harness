@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 
+	"github.com/dzshowrav/dz-harness/internal/browser"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/models"
@@ -72,6 +73,7 @@ const (
 	overlayLSP
 	overlayMemory
 	overlayThoughts
+	overlayBrowser
 )
 
 type animTickMsg struct{}
@@ -240,6 +242,7 @@ type tuiModel struct {
 	memInputMode      string
 	memInput          textinput.Model
 	seqState          thinking.SessionState
+	browserStatus     browser.StatusInfo
 	subagents         []db.SessionInfo
 
 	eventCh chan tea.Msg
@@ -782,6 +785,16 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.setToast("Thoughts: "+msg.Err))
 		} else {
 			m.seqState = msg.State
+		}
+
+	case browserStatusMsg:
+		if msg.Err != "" {
+			cmds = append(cmds, m.setToast("Browser: "+msg.Err))
+		} else {
+			m.browserStatus = msg.Status
+			if msg.Toast != "" {
+				cmds = append(cmds, m.setToast(msg.Toast))
+			}
 		}
 
 	case loadedDataMsg:
@@ -1709,6 +1722,10 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		m.overlayIndex = 0
 		m.overlay = overlayThoughts
 		*cmds = append(*cmds, m.loadThoughtsCmd())
+	case "browser", "pw", "playwright":
+		m.overlayIndex = 0
+		m.overlay = overlayBrowser
+		*cmds = append(*cmds, m.loadBrowserStatusCmd())
 	case "keybinds":
 		m.keybindEdit = ""
 		m.openOverlay(overlayKeybinds)
@@ -2201,6 +2218,9 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 	}
 	if m.overlay == overlayThoughts {
 		return m.handleThoughtsKey(msg, cmds)
+	}
+	if m.overlay == overlayBrowser {
+		return m.handleBrowserKey(msg, cmds)
 	}
 	if m.overlay == overlayLSP {
 		switch msg.String() {
@@ -3205,6 +3225,9 @@ func (m *tuiModel) renderOverlay() string {
 	}
 	if m.overlay == overlayThoughts {
 		return m.renderThoughtsModal()
+	}
+	if m.overlay == overlayBrowser {
+		return m.renderBrowserModal()
 	}
 	if m.overlay == overlayLSP {
 		return m.renderLSPModal()

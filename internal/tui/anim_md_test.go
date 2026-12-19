@@ -477,6 +477,11 @@ func TestPromptHistoryUndoAndImagePreview(t *testing.T) {
 	if !strings.Contains(thView, "Sequential Thinking (Built-in Permanent)") {
 		t.Fatalf("unexpected thoughts modal render:\n%s", thView)
 	}
+	// Built-in Playwright CDP browser modal
+	brView := stripANSI(m.renderBrowserModal())
+	if !strings.Contains(brView, "Playwright CDP Browser (Built-in Permanent)") {
+		t.Fatalf("unexpected browser modal render:\n%s", brView)
+	}
 }
 
 func lipglossWidth(s string) int {

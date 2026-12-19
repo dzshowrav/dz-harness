@@ -21,9 +21,12 @@
 - **LSP Client & Plugin Hooks** (`internal/lsp/`, `internal/plugin/`):
   - Persistent warm Content-Length framed stdio JSON-RPC 2.0 LSP Manager (`documentSymbol`, `hover`, `definition`, `references`, `completion`, cached `publishDiagnostics`) exposed via `/api/lsp`, `/api/lsp/active`, `/api/lsp/diagnostics`, `/api/lsp/symbols`, `/api/lsp/hover`, `/api/lsp/definition`, `/api/lsp/references`, `/api/lsp/completion`.
   - Local script hook runtime (`bun` -> `node` -> `sh`) with synchronous `prompt.before`/`tool.before` rewrite & veto directives, custom tool registration (`*.tools.json` + `tools.register`/`tool.execute`), async `prompt.started`/`tool.after`, and `GET /api/plugin/tools` / `POST /api/plugin/hook`.
+- **Built-in Permanent MCP Servers (`agentmemory`, `sequential-thinking`, `filesystem`, `playwright`)**:
+  - Zero Node/`npx` required — natively compiled in Go and exposed via `dz-harness mcp serve-memory|serve-thinking|serve-filesystem|serve-playwright`, `/api/mcp`, and direct LLM tool calls.
+  - Pure-Go RFC-6455 WebSocket + CDP client (`internal/browser/`) drives Termux Chromium (`chromium-browser --headless=new --no-sandbox --disable-gpu`) or remote `--cdp-url`, with lightweight pure-Go HTTP fallback and automatic Termux Chromium provisioning (`install-termux.sh`, `dz-harness setup-browser`, `.deb` `Depends: chromium`).
 - **Interactive TUI** (`internal/tui/`):
   - Clean centered home screen (official animated SVG-derived half-block logo), symmetric 1-col margin layout, full-height sidebar on `>=104` cols, lifted OLED-safe prompt box (`╻`/`┃`/`╹` shimmer border, inner spacing, bottom gap), non-wrapping `metaRow`, dynamic `cwd:branch` + context-aware tip footer.
-  - 38 built-in slash commands (including `/terminal` [`Alt+X`] and `/lsp`), compact 8-row scrollable `/` & `@` popups, 34 extracted themes, 13 block/braille spinners, 5 embedded `.mp3` audio cues.
+  - 41 built-in slash commands (including `/memory`, `/thoughts`, `/browser`, `/terminal` [`Alt+X`], and `/lsp`), compact 8-row scrollable `/` & `@` popups, 34 extracted themes, 13 block/braille spinners, 5 embedded `.mp3` audio cues.
   - Z-index dimmed modal compositor, pure-Go Markdown + syntax highlighter + OSC-8 links, unified & split `/diff`, `/attach` PNG/JPEG/GIF/WebP draft & chat half-block thumbnail preview with dimensions/size metadata, multi-step `question` wizard (blocking server form reply), live `permission` modal, interactive `/terminal` modal, `/lsp` modal, `/subagents`, `/keybinds`, `/mouse` (`Ctrl+L`), `/timeline`, `/find`, prompt `↑`/`↓` history, and `Ctrl+Z` undo.
 
 ## 3. Data & Cost Estimation

@@ -183,7 +183,15 @@ chmod +x scripts/install-termux.sh
 ./scripts/install-termux.sh
 ```
 
-This compiles a stripped static binary with `CGO_ENABLED=0` and installs it directly into `$PREFIX/bin/dz-harness`. Launch it from **any** folder:
+This compiles a stripped static binary with `CGO_ENABLED=0`, installs it into `$PREFIX/bin/dz-harness`, and automatically ensures Termux `x11-repo` + `chromium` are ready for the built-in permanent Playwright CDP MCP (pass `--no-browser` or `SKIP_BROWSER=1` to skip browser installation).
+
+Also ships **4 zero-install built-in permanent MCP servers** natively compiled in Go (`dz-harness mcp list`):
+- `agentmemory` (`dz-harness mcp serve-memory`) — 14 persistent SQLite + BM25 memory tools + `/memory` modal
+- `sequential-thinking` (`dz-harness mcp serve-thinking`) — structured revision/branching chain + `/thoughts` modal
+- `filesystem` (`dz-harness mcp serve-filesystem`) — 16 symlink-sandboxed file/tree tools
+- `playwright` (`dz-harness mcp serve-playwright`) — 25 pure-Go WebSocket CDP browser automation tools + `/browser` modal
+
+Launch from **any** folder:
 
 ```bash
 dz-harness

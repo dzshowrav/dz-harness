@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dzshowrav/dz-harness/internal/acp"
+	"github.com/dzshowrav/dz-harness/internal/browser"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/fs"
@@ -1359,6 +1360,27 @@ func handleAuthImport(ctx *ParsedContext) int {
 		fmt.Fprintln(os.Stderr, msg)
 		return 0
 	})
+}
+
+func handleMCPServePlaywright(ctx *ParsedContext) int {
+	dir := ctx.FlagString("dir")
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	eng := browser.NewEngine(dir, ctx.FlagString("cdp-url"), ctx.FlagBool("auto-install"))
+	if err := browser.ServeMCPStdio(context.Background(), eng, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func handleMCPSetupPlaywright(ctx *ParsedContext) int {
+	if err := browser.InstallChromium(context.Background(), os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }
 
 func handleMCPServeFilesystem(ctx *ParsedContext) int {

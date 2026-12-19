@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/dzshowrav/dz-harness/internal/agent"
+	"github.com/dzshowrav/dz-harness/internal/browser"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/fs"
@@ -78,8 +79,10 @@ type Server struct {
 	URL      string
 	listener net.Listener
 	httpSrv  *http.Server
-	llm      *provider.Client
-	seqThink *thinking.Engine
+	llm        *provider.Client
+	seqThink   *thinking.Engine
+	browserMu  sync.Mutex
+	browserEng *browser.Engine
 
 	mu           sync.RWMutex
 	subs         map[chan Event]struct{}
@@ -146,8 +149,15 @@ func Start(opts Options) (*Server, error) {
 	return s, nil
 }
 
-// Close shuts down the server, warm LSP clients, live PTY sessions, and removes owned registration.
+// Close shuts down the server, warm LSP clients, live PTY sessions, browser engine, and removes owned registration.
 func (s *Server) Close() error {
+	s.browserMu.Lock()
+	bEng := s.browserEng
+	s.browserEng = nil
+	s.browserMu.Unlock()
+	if bEng != nil {
+		_ = bEng.Close()
+	}
 	lsp.DefaultManager.CloseAll()
 	livePTYMu.Lock()
 	ptys := make([]*livePTY, 0, len(livePTYMap))
@@ -635,12 +645,49 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				Type:   "builtin",
 				Status: mcp.ServerStatus{Status: "connected"},
 			},
+			{
+				Name:   "playwright",
+				Type:   "builtin",
+				Status: mcp.ServerStatus{Status: "connected"},
+			},
 		}
 		entries = append(entries, mcp.ListFromConfig(cfg)...)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"location": db.LocationRef{Directory: dir},
 			"data":     entries,
 		})
+	})
+
+	mux.HandleFunc("/api/browser", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		eng := s.getBrowserEngine(dir, cfg)
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, eng.Status())
+		case http.MethodPost:
+			var body struct {
+				Action string `json:"action"` // "setup", "close"
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			switch body.Action {
+			case "setup":
+				var logBuf strings.Builder
+				err := browser.InstallChromium(r.Context(), &logBuf)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "log": logBuf.String()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": eng.Status(), "log": logBuf.String()})
+			case "close":
+				_ = eng.Close()
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": eng.Status()})
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unknown action"})
+			}
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
 	})
 
 	mux.HandleFunc("/api/thinking", func(w http.ResponseWriter, r *http.Request) {
@@ -1238,6 +1285,24 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	})
 }
 
+func (s *Server) getBrowserEngine(workDir string, cfg map[string]any) *browser.Engine {
+	s.browserMu.Lock()
+	defer s.browserMu.Unlock()
+	if s.browserEng == nil {
+		autoInstall := false
+		if v, ok := cfg["autoInstallBrowser"].(bool); ok {
+			autoInstall = v
+		} else if cliCfg, _, err := config.LoadCLIConfig(s.Opts.Global); err == nil {
+			if v, ok := cliCfg["autoInstallBrowser"].(bool); ok {
+				autoInstall = v
+			}
+		}
+		cdpURL, _ := cfg["cdpUrl"].(string)
+		s.browserEng = browser.NewEngine(workDir, cdpURL, autoInstall)
+	}
+	return s.browserEng
+}
+
 func (s *Server) requestToolPermission(ctx context.Context, ses *db.SessionInfo, action, resource string) bool {
 	pid, _, _, _ := s.Opts.Store.ResolveProjectID(ses.Location.Directory)
 	if s.Opts.Store.HasPermissionRule(pid, action, resource) {
@@ -1727,7 +1792,9 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	toolSpecs := append(tools.Specs(), memory.Specs()...)
 	toolSpecs = append(toolSpecs, thinking.Spec())
 	toolSpecs = append(toolSpecs, fs.LLMExtraSpecs()...)
+	toolSpecs = append(toolSpecs, browser.Specs()...)
 	fsSandbox := fs.NewSandbox(ses.Location.Directory)
+	bEng := s.getBrowserEngine(ses.Location.Directory, cfg)
 	customTools := map[string]plugin.CustomToolSpec{}
 	for _, ct := range plugin.DiscoverCustomTools(ctx, s.Opts.Global.Config, ses.Location.Directory) {
 		customTools[ct.Name] = ct
@@ -1906,7 +1973,8 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 			var toolErr error
 			needsPerm := !autoApprove && (tc.Name == "shell" || tc.Name == "write" || tc.Name == "edit" || tc.Name == "patch" ||
 				tc.Name == "multiedit" || tc.Name == "append_file" || tc.Name == "move_file" || tc.Name == "copy_file" ||
-				tc.Name == "write_file" || tc.Name == "edit_file")
+				tc.Name == "write_file" || tc.Name == "edit_file" || tc.Name == "browser_run_code_unsafe" ||
+				tc.Name == "browser_evaluate" || tc.Name == "browser_file_upload")
 			if needsPerm {
 				resLabel, _ := json.Marshal(tc.Input)
 				if !s.requestToolPermission(ctx, ses, tc.Name, string(resLabel)) {
@@ -1924,6 +1992,8 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 					t0 := time.Now()
 					if tc.Name == "sequentialthinking" {
 						out, meta, toolErr = s.seqThink.Process(ses.ID, tc.Input)
+					} else if browser.IsBrowserTool(tc.Name) {
+						out, meta, toolErr = browser.Execute(ctx, bEng, tc.Name, tc.Input)
 					} else if fs.IsFilesystemTool(tc.Name) {
 						out, meta, toolErr = fs.Execute(fsSandbox, tc.Name, tc.Input)
 					} else if memory.IsMemoryTool(tc.Name) {

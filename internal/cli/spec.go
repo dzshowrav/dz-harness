@@ -372,6 +372,23 @@ func BuildRootSpec() *CommandSpec {
 						},
 						Handler: handleMCPServeFilesystem,
 					},
+					{
+						Name:          "serve-playwright",
+						Description:   "Run the built-in permanent Playwright CDP MCP server over stdio",
+						HasStandalone: true,
+						Flags: []FlagSpec{
+							{Name: "dir", Kind: FlagString, Description: "Workspace directory for saved screenshots/snapshots"},
+							{Name: "cdp-url", Kind: FlagString, Description: "Attach to an existing Chromium CDP HTTP endpoint (e.g. http://127.0.0.1:9222)"},
+							{Name: "auto-install", Kind: FlagBool, Description: "Automatically install Termux Chromium if missing"},
+						},
+						Handler: handleMCPServePlaywright,
+					},
+					{
+						Name:          "setup-playwright",
+						Description:   "Install or verify Termux Chromium required by the built-in Playwright MCP",
+						HasStandalone: true,
+						Handler:       handleMCPSetupPlaywright,
+					},
 				},
 			},
 			{
@@ -617,6 +634,13 @@ func BuildRootSpec() *CommandSpec {
 					{Name: "stdio", Kind: FlagBool},
 				},
 				Handler: handleServe,
+			},
+			{
+				Name:          "setup-browser",
+				Description:   "Install or verify Termux Chromium for built-in Playwright MCP",
+				Hidden:        true,
+				HasStandalone: true,
+				Handler:       handleMCPSetupPlaywright,
 			},
 		},
 	}

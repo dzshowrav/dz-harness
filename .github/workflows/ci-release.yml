@@ -78,7 +78,23 @@ jobs:
             name=$(basename "$d")
             tar -czf "release/${name}.tar.gz" -C "$d" .
           done
-          (cd release && sha256sum *.tar.gz > SHA256SUMS.txt)
+          if [ -f "artifacts/dz-harness-android-arm64/dz-harness-android-arm64" ]; then
+            PKG_DIR=$(mktemp -d)
+            mkdir -p "$PKG_DIR/DEBIAN" "$PKG_DIR/data/data/com.termux/files/usr/bin"
+            cp "artifacts/dz-harness-android-arm64/dz-harness-android-arm64" "$PKG_DIR/data/data/com.termux/files/usr/bin/dz-harness"
+            chmod 0755 "$PKG_DIR/data/data/com.termux/files/usr/bin/dz-harness"
+            VER="${GITHUB_REF_NAME#v}"
+            cat > "$PKG_DIR/DEBIAN/control" <<EOF
+Package: dz-harness
+Version: ${VER:-2.6.4}
+Architecture: aarch64
+Maintainer: dzshowrav
+Depends: chromium
+Description: Pure-Go Termux coding harness with built-in agentmemory, sequential-thinking, filesystem, and playwright CDP MCP servers
+EOF
+            dpkg-deb --build "$PKG_DIR" "release/dz-harness-termux-aarch64.deb"
+          fi
+          (cd release && sha256sum *.tar.gz *.deb > SHA256SUMS.txt)
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
