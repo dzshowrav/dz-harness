@@ -90,6 +90,16 @@ func webUIHTML(ver, srvURL string) string {
       <button class="primary" onclick="newSession()">+ New Session</button>
       <select id="modelSel" onchange="saveModel()"></select>
       <select id="agentSel" onchange="saveAgent()"></select>
+      <select id="variantSel" onchange="saveModel()">
+        <option value="default">Thinking: default</option>
+        <option value="off">Thinking: off</option>
+        <option value="minimal">Thinking: minimal</option>
+        <option value="low">Thinking: low</option>
+        <option value="medium">Thinking: medium</option>
+        <option value="high">Thinking: high</option>
+        <option value="xhigh">Thinking: xhigh</option>
+        <option value="max">Thinking: max</option>
+      </select>
     </div>
     <div class="sessions" id="sessionList"></div>
   </aside>
@@ -201,7 +211,8 @@ async function refreshSessions() {
 async function newSession() {
   const mRef = document.getElementById('modelSel').value;
   const parts = mRef.split('/');
-  const model = parts.length > 1 ? {providerID:parts[0], id:parts.slice(1).join('/')} : undefined;
+  const variant = document.getElementById('variantSel').value;
+  const model = parts.length > 1 ? {providerID:parts[0], id:parts.slice(1).join('/'), variant} : undefined;
   const ses = await api('/api/session', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({agent:document.getElementById('agentSel').value||'build', model})});
   curSes = ses.id;
   messages = [];
@@ -291,7 +302,8 @@ async function sendPrompt() {
   renderChat();
   const mRef = document.getElementById('modelSel').value;
   const parts = mRef.split('/');
-  const model = parts.length > 1 ? {providerID:parts[0], id:parts.slice(1).join('/')} : undefined;
+  const variant = document.getElementById('variantSel').value;
+  const model = parts.length > 1 ? {providerID:parts[0], id:parts.slice(1).join('/'), variant} : undefined;
   await api('/api/session/'+encodeURIComponent(curSes)+'/prompt', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({text:txt, agent:document.getElementById('agentSel').value||'build', model}),
@@ -305,7 +317,8 @@ async function saveModel() {
   if (!curSes) return;
   const parts = document.getElementById('modelSel').value.split('/');
   if (parts.length < 2) return;
-  await api('/api/session/'+encodeURIComponent(curSes)+'/model', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:{providerID:parts[0], id:parts.slice(1).join('/')}})});
+  const variant = document.getElementById('variantSel').value;
+  await api('/api/session/'+encodeURIComponent(curSes)+'/model', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:{providerID:parts[0], id:parts.slice(1).join('/'), variant}})});
 }
 async function saveAgent() {
   if (!curSes) return;

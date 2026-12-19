@@ -164,6 +164,7 @@ func defaultKeybinds() map[string]string {
 		"sidebar":   "ctrl+b",
 		"tools":     "ctrl+o",
 		"thinkFold": "ctrl+r",
+		"variant":   "alt+t",
 		"mouse":     "ctrl+l",
 		"new":       "ctrl+n",
 	}
@@ -178,6 +179,7 @@ func keybindActionLabels() []struct{ Action, Desc string } {
 		{"sidebar", "Toggle info sidebar"},
 		{"tools", "Expand/collapse tool output"},
 		{"thinkFold", "Fold/expand Thinking card"},
+		{"variant", "Cycle thinking level (effort)"},
 		{"mouse", "Toggle mouse capture (copy mode)"},
 		{"new", "Start new session"},
 	}
@@ -218,4 +220,33 @@ func formatSubagentLine(id, title, agentName string) string {
 		agentName = "subagent"
 	}
 	return fmt.Sprintf("[%s] %s", agentName, title)
+}
+
+type variantOption struct {
+	ID    string
+	Label string
+	Hint  string
+}
+
+func variantLevels() []variantOption {
+	return []variantOption{
+		{ID: "default", Label: "default", Hint: "provider default"},
+		{ID: "off", Label: "off", Hint: "disable thinking"},
+		{ID: "minimal", Label: "minimal", Hint: "1k budget"},
+		{ID: "low", Label: "low", Hint: "2k budget"},
+		{ID: "medium", Label: "medium", Hint: "8k budget"},
+		{ID: "high", Label: "high", Hint: "16k budget"},
+		{ID: "xhigh", Label: "xhigh", Hint: "24k budget"},
+		{ID: "max", Label: "max", Hint: "32k budget"},
+	}
+}
+
+func isValidVariant(v string) bool {
+	vl := strings.ToLower(strings.TrimSpace(v))
+	for _, opt := range variantLevels() {
+		if opt.ID == vl {
+			return true
+		}
+	}
+	return false
 }

@@ -1193,17 +1193,34 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 
 	cfg := s.configWithCredentials(ses.Location.Directory)
 	providerID, modelID := "opencode", "big-pickle"
+	cliCfg, _, cliErr := config.LoadCLIConfig(s.Opts.Global)
 	if ses.Model != nil && ses.Model.ProviderID != "" {
 		providerID = ses.Model.ProviderID
 		modelID = ses.Model.ID
 	} else if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
 		parts := strings.SplitN(m, "/", 2)
 		providerID, modelID = parts[0], parts[1]
-	} else if cliCfg, _, err := config.LoadCLIConfig(s.Opts.Global); err == nil {
+	} else if cliErr == nil {
 		if m, ok := cliCfg["model"].(string); ok && strings.Contains(m, "/") {
 			parts := strings.SplitN(m, "/", 2)
 			providerID, modelID = parts[0], parts[1]
 		}
+	}
+	variant := ""
+	if ses.Model != nil && ses.Model.Variant != "" {
+		variant = ses.Model.Variant
+	} else if cliErr == nil {
+		if v, ok := cliCfg["variant"].(string); ok && v != "" {
+			variant = v
+		}
+	}
+	if variant == "" {
+		if v, ok := cfg["variant"].(string); ok && v != "" {
+			variant = v
+		}
+	}
+	if variant != "" && variant != "default" {
+		cfg["variant"] = variant
 	}
 	agentName := ses.Agent
 	if agentName == "" {
@@ -1240,7 +1257,7 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 				"sessionID":          ses.ID,
 				"assistantMessageID": asstID,
 				"agent":              agentName,
-				"model":              map[string]any{"providerID": providerID, "id": modelID},
+				"model":              map[string]any{"providerID": providerID, "id": modelID, "variant": variant},
 			},
 		})
 

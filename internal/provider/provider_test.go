@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -117,5 +119,72 @@ func TestReasoningAndThinkTagStreaming(t *testing.T) {
 	}
 	if ares.Reasoning != "plan" || ares.Text != "done" {
 		t.Fatalf("anthropic SSE failed: reason=%q text=%q", ares.Reasoning, ares.Text)
+	}
+}
+
+func TestThinkingLevelPayloads(t *testing.T) {
+	c := NewClient()
+
+	// 1. Standard OpenAI-compatible receives reasoning_effort
+	var oaiBody map[string]any
+	oai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &oaiBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer oai.Close()
+	_, err := c.Complete(context.Background(), "custom-oai", "o3", map[string]any{
+		"variant":  "xhigh",
+		"provider": map[string]any{"custom-oai": map[string]any{"api": oai.URL, "wire": "openai", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "q"}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oaiBody["reasoning_effort"] != "xhigh" {
+		t.Fatalf("expected reasoning_effort=xhigh, got %#v", oaiBody["reasoning_effort"])
+	}
+
+	// 2. Anthropic receives thinking.budget_tokens and max_tokens > budget_tokens
+	var antBody map[string]any
+	ant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &antBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer ant.Close()
+	_, err = c.Complete(context.Background(), "custom-ant", "claude-sonnet", map[string]any{
+		"variant":  "high",
+		"provider": map[string]any{"custom-ant": map[string]any{"api": ant.URL, "wire": "anthropic", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "q"}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th, _ := antBody["thinking"].(map[string]any)
+	if th["type"] != "enabled" || th["budget_tokens"] != float64(16384) || antBody["max_tokens"].(float64) <= 16384 {
+		t.Fatalf("unexpected Anthropic thinking payload: %#v", antBody)
+	}
+
+	// 3. Gemini receives generationConfig.thinkingConfig.thinkingBudget
+	var gemBody map[string]any
+	gem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &gemBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}`))
+	}))
+	defer gem.Close()
+	_, err = c.Complete(context.Background(), "custom-gem", "gemini-2.5-pro", map[string]any{
+		"variant":  "low",
+		"provider": map[string]any{"custom-gem": map[string]any{"api": gem.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "q"}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc, _ := gemBody["generationConfig"].(map[string]any)
+	tc, _ := gc["thinkingConfig"].(map[string]any)
+	if tc["thinkingBudget"] != float64(2048) {
+		t.Fatalf("expected Gemini thinkingBudget=2048, got %#v", gemBody)
 	}
 }

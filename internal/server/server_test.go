@@ -278,14 +278,14 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	resp, _ = doReq(http.MethodPost, "/api/session/"+syncSes.ID+"/prompt", map[string]any{
 		"text":  "hi",
 		"agent": "plan",
-		"model": map[string]any{"providerID": "openrouter", "id": "recursive/flint-v1.1:free"},
+		"model": map[string]any{"providerID": "openrouter", "id": "recursive/flint-v1.1:free", "variant": "xhigh"},
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("prompt with model failed: %d", resp.StatusCode)
 	}
 	resp, raw = doReq(http.MethodGet, "/api/session/"+syncSes.ID, nil)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"providerID":"openrouter"`) || !strings.Contains(string(raw), `"id":"recursive/flint-v1.1:free"`) || !strings.Contains(string(raw), `"agent":"plan"`) {
-		t.Fatalf("expected prompt model & agent synced on session; got: %s", string(raw))
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"providerID":"openrouter"`) || !strings.Contains(string(raw), `"id":"recursive/flint-v1.1:free"`) || !strings.Contains(string(raw), `"variant":"xhigh"`) || !strings.Contains(string(raw), `"agent":"plan"`) {
+		t.Fatalf("expected prompt model, variant & agent synced on session; got: %s", string(raw))
 	}
 
 	// 8. Rich offline Web UI tabs + LSP + Jobs + Inbox + Forms + References + PTY resize/stream + parentID filter

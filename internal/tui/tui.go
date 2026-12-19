@@ -65,6 +65,7 @@ const (
 	overlayQuestion
 	overlaySubagents
 	overlayKeybinds
+	overlayVariants
 )
 
 type animTickMsg struct{}
@@ -209,6 +210,7 @@ type tuiModel struct {
 	questionCustom    bool
 	activeTodos       []map[string]any
 	thinkingCollapsed bool
+	variant           string
 	mouseEnabled      bool
 	diffSplit         bool
 	keybinds          map[string]string
@@ -315,6 +317,10 @@ func Run(ctx context.Context, opts Options) error {
 	if v, ok := cliCfg["thinking"].(bool); ok {
 		thinking = v
 	}
+	variant := "default"
+	if v, ok := cliCfg["variant"].(string); ok && isValidVariant(v) {
+		variant = strings.ToLower(strings.TrimSpace(v))
+	}
 	mouseEnabled := true
 	if v, ok := cliCfg["mouse"].(bool); ok {
 		mouseEnabled = v
@@ -333,6 +339,7 @@ func Run(ctx context.Context, opts Options) error {
 		height:         24,
 		sidebar:        sidebar,
 		thinking:       thinking,
+		variant:        variant,
 		mouseEnabled:   mouseEnabled,
 		keybinds:       keybinds,
 		animations:     animations,
@@ -458,6 +465,7 @@ func (m *tuiModel) bootstrapCmd() tea.Cmd {
 				"location": db.LocationRef{Directory: m.dir},
 			}
 			if mr := parseModelRef(m.modelRef); mr != nil {
+				mr.Variant = m.variant
 				payload["model"] = mr
 			}
 			if resp, err := m.opts.Endpoint.PostJSON("/api/session", payload); err == nil {
@@ -520,6 +528,9 @@ func (m *tuiModel) sendPromptCmd(text string) tea.Cmd {
 	sid := m.sessionID
 	agent := m.agentName
 	modelRef := parseModelRef(m.modelRef)
+	if modelRef != nil {
+		modelRef.Variant = m.variant
+	}
 	auto := m.opts.Auto
 	return func() tea.Msg {
 		payload := map[string]any{
@@ -558,11 +569,12 @@ func (m *tuiModel) switchAgentCmd(agentID string) tea.Cmd {
 
 func (m *tuiModel) switchModelCmd(ref string) tea.Cmd {
 	sid := m.sessionID
+	variant := m.variant
 	return func() tea.Msg {
 		if sid != "" && strings.Contains(ref, "/") {
 			parts := strings.SplitN(ref, "/", 2)
 			resp, err := m.opts.Endpoint.PostJSON("/api/session/"+url.PathEscape(sid)+"/model", map[string]any{
-				"model": db.ModelRef{ProviderID: parts[0], ID: parts[1]},
+				"model": db.ModelRef{ProviderID: parts[0], ID: parts[1], Variant: variant},
 			})
 			if err == nil {
 				_ = resp.Body.Close()
@@ -682,6 +694,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if msg.Session.Model != nil && msg.Session.Model.ProviderID != "" {
 				m.modelRef = msg.Session.Model.ProviderID + "/" + msg.Session.Model.ID
+				if msg.Session.Model.Variant != "" && isValidVariant(msg.Session.Model.Variant) {
+					m.variant = strings.ToLower(msg.Session.Model.Variant)
+				}
 			} else if m.modelRef != "" && m.opts.Endpoint.URL != "" {
 				cmds = append(cmds, m.switchModelCmd(m.modelRef))
 			}
@@ -1034,6 +1049,9 @@ func (m *tuiModel) matchActionKey(k string, cmds *[]tea.Cmd) bool {
 			m.refreshViewport()
 			*cmds = append(*cmds, m.setToast(fmt.Sprintf("Thinking collapsed: %v", m.thinkingCollapsed)))
 			return true
+		case "variant":
+			m.cycleVariant(cmds)
+			return true
 		case "mouse":
 			m.mouseEnabled = !m.mouseEnabled
 			m.saveCLISetting("mouse", m.mouseEnabled)
@@ -1311,6 +1329,40 @@ func (m *tuiModel) cycleAgent(cmds *[]tea.Cmd) {
 	*cmds = append(*cmds, m.switchAgentCmd(m.agentName))
 }
 
+func (m *tuiModel) applyVariant(level string, cmds *[]tea.Cmd) {
+	lv := strings.ToLower(strings.TrimSpace(level))
+	if !isValidVariant(lv) {
+		*cmds = append(*cmds, m.setToast("Invalid level: "+level+" (default/off/minimal/low/medium/high/xhigh/max)"))
+		return
+	}
+	m.variant = lv
+	m.saveCLISetting("variant", lv)
+	if lv == "off" {
+		m.thinking = false
+		m.saveCLISetting("thinking", false)
+	} else {
+		m.thinking = true
+		m.saveCLISetting("thinking", true)
+	}
+	if m.opts.Endpoint.URL != "" {
+		*cmds = append(*cmds, m.switchModelCmd(m.modelRef))
+	}
+	*cmds = append(*cmds, m.setToast("Thinking level: "+lv))
+}
+
+func (m *tuiModel) cycleVariant(cmds *[]tea.Cmd) {
+	opts := variantLevels()
+	cur := 0
+	for i, o := range opts {
+		if o.ID == m.variant {
+			cur = i
+			break
+		}
+	}
+	next := opts[(cur+1)%len(opts)].ID
+	m.applyVariant(next, cmds)
+}
+
 func (m *tuiModel) syncAutocomplete() {
 	val := m.input.Value()
 	if m.shellMode || val == "" {
@@ -1556,9 +1608,17 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 	case "new":
 		*cmds = append(*cmds, m.newSessionCmd())
 	case "thinking", "variants", "effort":
-		m.thinking = !m.thinking
-		m.saveCLISetting("thinking", m.thinking)
-		*cmds = append(*cmds, m.setToast(fmt.Sprintf("Thinking display: %v", m.thinking)))
+		if argStr != "" {
+			if strings.EqualFold(argStr, "toggle") {
+				m.thinking = !m.thinking
+				m.saveCLISetting("thinking", m.thinking)
+				*cmds = append(*cmds, m.setToast(fmt.Sprintf("Thinking display: %v", m.thinking)))
+			} else {
+				m.applyVariant(argStr, cmds)
+			}
+			return false
+		}
+		m.openOverlay(overlayVariants)
 	case "sidebar":
 		m.sidebar = !m.sidebar
 		m.saveCLISetting("sidebar", m.sidebar)
@@ -1728,6 +1788,7 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			{Label: "Expand tools", Hint: fmt.Sprintf("%v", m.expandTools), Value: "expandTools"},
 			{Label: "Sidebar", Hint: fmt.Sprintf("%v", m.sidebar), Value: "sidebar"},
 			{Label: "Thinking display", Hint: fmt.Sprintf("%v", m.thinking), Value: "thinking"},
+			{Label: "Thinking level", Hint: m.currentVariantLabel(), Value: "variant"},
 			{Label: "Mouse capture", Hint: fmt.Sprintf("%v", m.mouseEnabled), Value: "mouse"},
 			{Label: "Keybindings", Hint: "customize", Value: "keybinds"},
 			{Label: "Auto-approve permissions", Hint: fmt.Sprintf("%v", m.opts.Auto), Value: "auto"},
@@ -1890,6 +1951,17 @@ func (m *tuiModel) overlayItems() []overlayItem {
 				if q == "" || strings.Contains(strings.ToLower(spec.Action+" "+spec.Desc), q) {
 					items = append(items, overlayItem{Label: spec.Desc, Hint: m.keybinds[spec.Action], Value: spec.Action})
 				}
+			}
+		}
+	case overlayVariants:
+		cur := m.currentVariantLabel()
+		for _, opt := range variantLevels() {
+			hint := opt.Hint
+			if opt.ID == cur {
+				hint = "active • " + opt.Hint
+			}
+			if q == "" || strings.Contains(strings.ToLower(opt.Label+" "+opt.Hint), q) {
+				items = append(items, overlayItem{Label: opt.Label, Hint: hint, Value: opt.ID})
 			}
 		}
 	}
@@ -2152,6 +2224,9 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.thinking = !m.thinking
 				m.saveCLISetting("thinking", m.thinking)
 				m.openOverlay(overlaySettings)
+			case "variant":
+				m.openOverlay(overlayVariants)
+				return textinput.Blink
 			case "mouse":
 				m.mouseEnabled = !m.mouseEnabled
 				m.saveCLISetting("mouse", m.mouseEnabled)
@@ -2340,6 +2415,8 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			m.filterInput.Placeholder = "e.g. ctrl+k, alt+m"
 			m.filterInput.Focus()
 			return textinput.Blink
+		case overlayVariants:
+			m.applyVariant(sel.Value, cmds)
 		}
 		m.refreshViewport()
 		return tea.Batch(*cmds...)
@@ -2905,6 +2982,8 @@ func (m *tuiModel) renderOverlay() string {
 		if m.keybindEdit != "" {
 			title = "Remap Keybind: " + m.keybindEdit
 		}
+	case overlayVariants:
+		title = "Select Thinking Level"
 	}
 
 	modalW := minInt(70, maxInt(34, m.width-4))
@@ -3149,8 +3228,16 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 	if provID != "" && innerW >= 42 {
 		candTags = append(candTags, tagPart{" " + provID, m.pal.TextMuted})
 	}
-	if m.thinking && innerW >= 54 {
-		candTags = append(candTags, tagPart{"  • thinking", m.pal.Purple})
+	if innerW >= 54 {
+		vl := m.currentVariantLabel()
+		switch {
+		case vl == "off":
+			candTags = append(candTags, tagPart{"  • think:off", m.pal.TextMuted})
+		case vl != "default":
+			candTags = append(candTags, tagPart{"  • " + vl, m.pal.Purple})
+		case m.thinking:
+			candTags = append(candTags, tagPart{"  • thinking", m.pal.Purple})
+		}
 	}
 	if m.opts.Auto && innerW >= 54 {
 		candTags = append(candTags, tagPart{"  • auto", m.pal.Warning})
@@ -3201,6 +3288,13 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 	// Continuous shimmer bottom half-block lip matching outer terminal Bg.
 	rows = append(rows, nextBar("╹")+capStyle.Render(strings.Repeat("▀", innerW)))
 	return strings.Join(rows, "\n")
+}
+
+func (m *tuiModel) currentVariantLabel() string {
+	if m.variant == "" {
+		return "default"
+	}
+	return m.variant
 }
 
 func (m *tuiModel) saveCLISetting(key string, val any) {

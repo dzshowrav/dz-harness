@@ -273,6 +273,27 @@ func TestPromptBoxFullAreaGeometryAndOverflow(t *testing.T) {
 		t.Fatalf("expected Keybindings modal")
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Thinking Level / Variant picker, direct /effort command, and metaRow badge
+	var vCmds []tea.Cmd
+	m.handleSlashCommand("/variants", &vCmds)
+	vv := m.View()
+	if m.overlay != overlayVariants || !strings.Contains(vv, "Select Thinking Level") || !strings.Contains(vv, "xhigh") || !strings.Contains(vv, "max") {
+		t.Fatalf("expected Select Thinking Level modal; got:\n%s", vv)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m.handleSlashCommand("/effort xhigh", &vCmds)
+	if m.variant != "xhigh" || !strings.Contains(m.renderPromptBox(80), "• xhigh") {
+		t.Fatalf("expected variant=xhigh and • xhigh badge in metaRow; variant=%q", m.variant)
+	}
+	m.handleSlashCommand("/effort off", &vCmds)
+	if m.variant != "off" || m.thinking || !strings.Contains(m.renderPromptBox(80), "• think:off") {
+		t.Fatalf("expected variant=off, thinking=false, and • think:off badge")
+	}
+	m.cycleVariant(&vCmds)
+	if m.variant != "minimal" {
+		t.Fatalf("expected cycleVariant off->minimal, got %q", m.variant)
+	}
 }
 
 func lipglossWidth(s string) int {

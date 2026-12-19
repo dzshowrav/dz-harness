@@ -173,6 +173,28 @@ func formatProviderError(label string, status int, raw []byte) error {
 	return fmt.Errorf("%s HTTP %d: %s", label, status, trimmed)
 }
 
+// variantBudget maps a thinking level name to an effort string and token budget.
+func variantBudget(variant string) (effort string, budget int) {
+	switch strings.ToLower(strings.TrimSpace(variant)) {
+	case "off", "none":
+		return "none", 0
+	case "minimal":
+		return "minimal", 1024
+	case "low":
+		return "low", 2048
+	case "medium":
+		return "medium", 8192
+	case "high":
+		return "high", 16384
+	case "xhigh":
+		return "xhigh", 24576
+	case "max":
+		return "high", 32768
+	default:
+		return "", -1
+	}
+}
+
 // Complete sends a chat completion request and streams or parses the response.
 func (c *Client) Complete(
 	ctx context.Context,
@@ -186,19 +208,20 @@ func (c *Client) Complete(
 	if baseURL == "" {
 		return CompletionResult{}, fmt.Errorf("no API endpoint configured for provider %q", providerID)
 	}
+	variant, _ := cfg["variant"].(string)
 	switch wire {
 	case "anthropic":
-		return c.completeAnthropic(ctx, baseURL, apiKey, modelID, messages, tools, onDelta)
+		return c.completeAnthropic(ctx, baseURL, apiKey, modelID, variant, messages, tools, onDelta)
 	case "gemini":
-		return c.completeGemini(ctx, baseURL, apiKey, modelID, messages, tools, onDelta)
+		return c.completeGemini(ctx, baseURL, apiKey, modelID, variant, messages, tools, onDelta)
 	default:
-		return c.completeOpenAI(ctx, baseURL, apiKey, modelID, messages, tools, onDelta)
+		return c.completeOpenAI(ctx, baseURL, apiKey, modelID, variant, messages, tools, onDelta)
 	}
 }
 
 func (c *Client) completeOpenAI(
 	ctx context.Context,
-	baseURL, apiKey, modelID string,
+	baseURL, apiKey, modelID, variant string,
 	messages []Message,
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
@@ -247,6 +270,13 @@ func (c *Client) completeOpenAI(
 		payload["tools"] = oaiTools
 	}
 	payload["include_reasoning"] = true
+	if effort, _ := variantBudget(variant); effort != "" {
+		if strings.Contains(strings.ToLower(baseURL), "openrouter.ai") {
+			payload["reasoning"] = map[string]any{"effort": effort}
+		} else if effort != "none" {
+			payload["reasoning_effort"] = effort
+		}
+	}
 
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
@@ -398,7 +428,7 @@ func (c *Client) completeOpenAI(
 
 func (c *Client) completeAnthropic(
 	ctx context.Context,
-	baseURL, apiKey, modelID string,
+	baseURL, apiKey, modelID, variant string,
 	messages []Message,
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
@@ -442,11 +472,20 @@ func (c *Client) completeAnthropic(
 		antMsgs = append(antMsgs, map[string]any{"role": role, "content": m.Content})
 	}
 
+	maxToks := 8192
 	payload := map[string]any{
 		"model":      modelID,
-		"max_tokens": 8192,
+		"max_tokens": maxToks,
 		"messages":   antMsgs,
 		"stream":     true,
+	}
+	if effort, budget := variantBudget(variant); effort == "none" {
+		payload["thinking"] = map[string]any{"type": "disabled"}
+	} else if budget > 0 {
+		if maxToks <= budget {
+			payload["max_tokens"] = budget + 4096
+		}
+		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 	}
 	if sysPrompt != "" {
 		payload["system"] = sysPrompt
@@ -535,7 +574,7 @@ func (c *Client) completeAnthropic(
 
 func (c *Client) completeGemini(
 	ctx context.Context,
-	baseURL, apiKey, modelID string,
+	baseURL, apiKey, modelID, variant string,
 	messages []Message,
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
@@ -557,6 +596,11 @@ func (c *Client) completeGemini(
 		})
 	}
 	payload := map[string]any{"contents": contents}
+	if effort, budget := variantBudget(variant); effort == "none" {
+		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 0}}
+	} else if budget > 0 {
+		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": budget}}
+	}
 	if len(sysParts) > 0 {
 		payload["systemInstruction"] = map[string]any{"parts": sysParts}
 	}
