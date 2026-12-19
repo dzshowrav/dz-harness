@@ -377,3 +377,47 @@ func TestGeminiToolSchemaSanitization(t *testing.T) {
 		t.Fatalf("expected zero-property object tool to omit parameters for Gemini, got %#v", emptyDecl)
 	}
 }
+
+func TestGeminiThoughtSignatureCaptureAndReplay(t *testing.T) {
+	turn := 0
+	var secondReq map[string]any
+	gem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		turn++
+		b, _ := io.ReadAll(r.Body)
+		if turn == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"checking","thought":true},{"functionCall":{"name":"list","args":{"dir":"."}},"thoughtSignature":"sig_abc123"}]}}]}`))
+			return
+		}
+		_ = json.Unmarshal(b, &secondReq)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"done"}]}}]}`))
+	}))
+	defer gem.Close()
+
+	c := NewClient()
+	cfg := map[string]any{"provider": map[string]any{"google": map[string]any{"api": gem.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}}}
+	res1, err := c.Complete(context.Background(), "google", "gemini-2.5-pro", cfg, []Message{{Role: "user", Content: "ls"}}, nil, nil)
+	if err != nil || len(res1.ToolCalls) != 1 || res1.ToolCalls[0].ThoughtSignature != "sig_abc123" {
+		t.Fatalf("expected ThoughtSignature captured from Gemini response, got res=%+v err=%v", res1, err)
+	}
+
+	// Replay captured signature + legacy tool call without signature
+	_, err = c.Complete(context.Background(), "google", "gemini-2.5-pro", cfg, []Message{
+		{Role: "user", Content: "ls"},
+		{Role: "assistant", ToolCalls: res1.ToolCalls},
+		{Role: "tool", ToolCallID: res1.ToolCalls[0].ID, Name: "list", Content: "main.go"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "legacy_1", Name: "read", Input: map[string]any{"filePath": "main.go"}}}},
+		{Role: "tool", ToolCallID: "legacy_1", Name: "read", Content: "package main"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(secondReq)
+	if !strings.Contains(string(raw), `"thoughtSignature":"sig_abc123"`) {
+		t.Fatalf("expected preserved thoughtSignature echoed back, got %s", string(raw))
+	}
+	if !strings.Contains(string(raw), `"thoughtSignature":"skip_thought_signature_validator"`) {
+		t.Fatalf("expected skip_thought_signature_validator for legacy tool call without signature, got %s", string(raw))
+	}
+}

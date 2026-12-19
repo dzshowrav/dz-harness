@@ -25,10 +25,11 @@ type ToolSpec struct {
 
 // ToolCall represents an LLM tool invocation.
 type ToolCall struct {
-	ID    string         `json:"id"`
-	Name  string         `json:"name"`
-	Input map[string]any `json:"input"`
-	Raw   string         `json:"raw,omitempty"`
+	ID               string         `json:"id"`
+	Name             string         `json:"name"`
+	Input            map[string]any `json:"input"`
+	Raw              string         `json:"raw,omitempty"`
+	ThoughtSignature string         `json:"thoughtSignature,omitempty"`
 }
 
 // ImagePart carries a base64-encoded image attachment for multimodal vision requests.
@@ -744,14 +745,23 @@ func (c *Client) completeGemini(
 				"inlineData": map[string]any{"mimeType": mime, "data": img.Data},
 			})
 		}
-		for _, tc := range m.ToolCalls {
+		for idx, tc := range m.ToolCalls {
 			args := tc.Input
 			if args == nil {
 				args = map[string]any{}
 			}
-			parts = append(parts, map[string]any{
+			part := map[string]any{
 				"functionCall": map[string]any{"name": tc.Name, "args": args},
-			})
+			}
+			sig := tc.ThoughtSignature
+			if sig == "" && (idx == 0 || m.ToolCalls[0].ThoughtSignature == "") {
+				// Official Gemini sentinel for legacy/cross-provider function calls lacking a saved signature.
+				sig = "skip_thought_signature_validator"
+			}
+			if sig != "" {
+				part["thoughtSignature"] = sig
+			}
+			parts = append(parts, part)
 		}
 		if len(parts) == 0 {
 			parts = append(parts, map[string]any{"text": ""})
@@ -809,9 +819,10 @@ func (c *Client) completeGemini(
 			FinishReason string `json:"finishReason"`
 			Content      struct {
 				Parts []struct {
-					Text         string `json:"text"`
-					Thought      bool   `json:"thought"`
-					FunctionCall *struct {
+					Text             string `json:"text"`
+					Thought          bool   `json:"thought"`
+					ThoughtSignature string `json:"thoughtSignature"`
+					FunctionCall     *struct {
 						Name string         `json:"name"`
 						Args map[string]any `json:"args"`
 					} `json:"functionCall"`
@@ -856,9 +867,10 @@ func (c *Client) completeGemini(
 			}
 			if p.FunctionCall != nil {
 				res.ToolCalls = append(res.ToolCalls, ToolCall{
-					ID:    fmt.Sprintf("call_%d", idx),
-					Name:  p.FunctionCall.Name,
-					Input: p.FunctionCall.Args,
+					ID:               fmt.Sprintf("call_%d", idx),
+					Name:             p.FunctionCall.Name,
+					Input:            p.FunctionCall.Args,
+					ThoughtSignature: p.ThoughtSignature,
 				})
 			}
 		}

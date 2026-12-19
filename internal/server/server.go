@@ -1734,7 +1734,8 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 					if inp == nil {
 						inp = map[string]any{}
 					}
-					tcs = append(tcs, provider.ToolCall{ID: p.ID, Name: p.Name, Input: inp})
+					sig, _ := p.State["thoughtSignature"].(string)
+					tcs = append(tcs, provider.ToolCall{ID: p.ID, Name: p.Name, Input: inp, ThoughtSignature: sig})
 					outStr, _ := p.State["output"].(string)
 					toolMsgs = append(toolMsgs, provider.Message{Role: "tool", ToolCallID: p.ID, Name: p.Name, Content: outStr})
 				}
@@ -2078,15 +2079,19 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 					},
 				})
 			}
+			toolState := map[string]any{
+				"status": map[bool]string{true: "error", false: "completed"}[toolErr != nil],
+				"input":  tc.Input,
+				"output": out,
+			}
+			if tc.ThoughtSignature != "" {
+				toolState["thoughtSignature"] = tc.ThoughtSignature
+			}
 			parts = append(parts, db.SessionPart{
-				Type: "tool",
-				ID:   tc.ID,
-				Name: tc.Name,
-				State: map[string]any{
-					"status": map[bool]string{true: "error", false: "completed"}[toolErr != nil],
-					"input":  tc.Input,
-					"output": out,
-				},
+				Type:  "tool",
+				ID:    tc.ID,
+				Name:  tc.Name,
+				State: toolState,
 			})
 			msgs = append(msgs, provider.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: out})
 		}
