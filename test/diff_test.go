@@ -137,6 +137,15 @@ func TestHelpAndVersionParity(t *testing.T) {
 				}
 				return
 			}
+			// dz-harness extends `pair` with managed Cloudflare Tunnel (--status, --stop).
+			if name == "pair --help" {
+				for _, want := range []string{"--remote", "--status", "--stop", "Cloudflare Tunnel"} {
+					if !strings.Contains(dzOut, want) {
+						t.Fatalf("expected %q in pair --help; got:\n%s", want, dzOut)
+					}
+				}
+				return
+			}
 			origOut, origErr, origCode := runCLI(origBin, env, args...)
 			if dzCode != origCode {
 				t.Fatalf("exit mismatch for %v: dz=%d orig=%d", args, dzCode, origCode)

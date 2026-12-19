@@ -110,6 +110,8 @@ func webUIHTML(ver, srvURL string) string {
       <button data-tab="diff" onclick="showTab('diff')">Diff</button>
       <button data-tab="files" onclick="showTab('files')">Files</button>
       <button data-tab="todos" onclick="showTab('todos')">Todos</button>
+      <button data-tab="terminal" onclick="showTab('terminal')">Terminal</button>
+      <button data-tab="lsp" onclick="showTab('lsp')">LSP</button>
       <button data-tab="providers" onclick="showTab('providers')">Providers</button>
       <span class="status-pill" id="statusPill">` + srvURL + `</span>
     </nav>
@@ -124,6 +126,26 @@ func webUIHTML(ver, srvURL string) string {
     </section>
     <section class="pane" id="pane-todos">
       <div class="card"><h4>Session Tasks</h4><div id="todoList">No todos yet.</div></div>
+    </section>
+    <section class="pane" id="pane-terminal">
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+        <span id="ptyBadge" style="font-size:11px;padding:2px 8px;border-radius:99px;background:#1e293b;color:var(--muted);">OFFLINE</span>
+        <button onclick="startTerm(true)">New Shell</button>
+        <button onclick="sendTermRaw('\x03')">Ctrl+C</button>
+        <button onclick="sendTermRaw('\x04')">Ctrl+D</button>
+        <button onclick="document.getElementById('termOut').textContent=''">Clear</button>
+        <button onclick="killTerm()">Kill</button>
+      </div>
+      <pre id="termOut" style="background:#07080b;color:#e6edf3;padding:12px;border-radius:8px;border:1px solid var(--border);min-height:280px;max-height:58vh;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;white-space:pre-wrap;word-break:break-word;">Click "New Shell" or open Terminal tab to launch /dev/ptmx.</pre>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <input id="termIn" placeholder="$ type shell command and press Enter..." style="flex:1;font-family:ui-monospace,monospace;" onkeydown="if(event.key==='Enter'){sendTermCmd();}"/>
+        <button class="primary" onclick="sendTermCmd()">Run</button>
+      </div>
+    </section>
+    <section class="pane" id="pane-lsp">
+      <div style="display:flex;gap:8px;margin-bottom:8px;"><button onclick="loadLSP()">Refresh LSP</button></div>
+      <div class="card"><h4>Installed &amp; Warm LSP Servers</h4><pre id="lspServers" style="font-size:12px;white-space:pre-wrap;"></pre></div>
+      <div class="card"><h4>Diagnostics</h4><pre id="lspDiags" style="font-size:12px;white-space:pre-wrap;"></pre></div>
     </section>
     <section class="pane" id="pane-providers">
       <div class="card">
@@ -174,6 +196,8 @@ function showTab(name) {
   if (name === 'diff') loadDiff();
   if (name === 'files') loadFiles();
   if (name === 'todos') loadTodos();
+  if (name === 'terminal') { if (!curPty) startTerm(false); }
+  if (name === 'lsp') loadLSP();
   if (name === 'providers') loadProviders();
 }
 async function api(url, opts) {
@@ -287,6 +311,8 @@ function connectSSE() {
     } else if (evt.type === 'session.execution.failed') {
       busy = false; document.getElementById('metaLine').textContent = 'Error';
       messages.push({role:'error', text:(d.error&&d.error.message)||'Execution failed'});
+    } else if (evt.type === 'session.updated' && d.title) {
+      refreshSessions();
     } else if (evt.type === 'todo.updated') {
       renderTodos(d.todos || []);
     }
@@ -366,6 +392,64 @@ async function saveCustomProvider() {
   await api('/api/provider/custom', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, name:id, baseURL, apiKey, models})});
   await bootstrap();
   loadProviders();
+}
+let curPty = '';
+let ptyEs = null;
+function stripAnsi(s) {
+  return String(s || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '');
+}
+function setPtyBadge(st) {
+  const b = document.getElementById('ptyBadge');
+  b.textContent = (st || 'offline').toUpperCase();
+  b.style.color = st === 'running' ? '#22c55e' : '#94a3b8';
+}
+async function startTerm(forceNew) {
+  if (forceNew && curPty) await killTerm();
+  const cols = Math.max(40, Math.floor((document.getElementById('termOut').clientWidth || 640) / 8));
+  const ps = await api('/api/pty', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({title:'web-sh', command:'sh', cols, rows:24})});
+  curPty = ps.id;
+  setPtyBadge(ps.status);
+  const outEl = document.getElementById('termOut');
+  outEl.textContent = stripAnsi(ps.output || '');
+  if (ptyEs) ptyEs.close();
+  ptyEs = new EventSource('/api/pty/' + encodeURIComponent(curPty) + '/stream');
+  ptyEs.onmessage = ev => {
+    const d = JSON.parse(ev.data);
+    if (d.status) setPtyBadge(d.status);
+    if (typeof d.output === 'string') outEl.textContent = stripAnsi(d.output);
+    else if (typeof d.chunk === 'string') outEl.textContent += stripAnsi(d.chunk);
+    outEl.scrollTop = outEl.scrollHeight;
+  };
+}
+async function sendTermCmd() {
+  const inp = document.getElementById('termIn');
+  const val = inp.value;
+  inp.value = '';
+  if (!curPty) await startTerm(false);
+  await api('/api/pty/' + encodeURIComponent(curPty), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({input:val + '\n', raw:true})});
+}
+async function sendTermRaw(seq) {
+  if (!curPty) return;
+  await api('/api/pty/' + encodeURIComponent(curPty), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({input:seq, raw:true})});
+}
+async function killTerm() {
+  if (ptyEs) { ptyEs.close(); ptyEs = null; }
+  if (curPty) {
+    await fetch('/api/pty/' + encodeURIComponent(curPty), {method:'DELETE'});
+    curPty = '';
+  }
+  setPtyBadge('exited');
+}
+async function loadLSP() {
+  const [srvs, act, diags] = await Promise.all([
+    api('/api/lsp').catch(() => []),
+    api('/api/lsp/active').catch(() => ({clients:[]})),
+    api('/api/lsp/diagnostics').catch(() => []),
+  ]);
+  const sLines = (srvs||[]).map(s => (s.installed ? '● ' : '○ ') + s.id + ' (' + s.language + ') [' + (s.extensions||[]).join(',') + ']');
+  const aLines = (act.clients||[]).map(c => '  warm PID ' + c.pid + ' • ' + c.serverID + ' • open=' + c.openFiles);
+  document.getElementById('lspServers').textContent = sLines.join('\n') + (aLines.length ? '\n\nActive warm sessions:\n' + aLines.join('\n') : '\n\nActive warm sessions: none yet');
+  document.getElementById('lspDiags').textContent = (diags||[]).length ? diags.map(d => '[' + d.source + '] ' + d.severity + ' ' + d.file + (d.line?':'+d.line:'') + ' — ' + d.message).join('\n') : '✓ No diagnostics reported';
 }
 document.getElementById('prompt').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }

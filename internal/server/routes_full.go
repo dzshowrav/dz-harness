@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
@@ -755,6 +756,14 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/lsp", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, lsp.ProbeServers())
 	})
+	mux.HandleFunc("/api/lsp/active", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"clients": lsp.DefaultManager.Active()})
+	})
+	mux.HandleFunc("/api/plugin/tools", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		specs := plugin.DiscoverCustomTools(r.Context(), s.Opts.Global.Config, dir)
+		writeJSON(w, http.StatusOK, map[string]any{"tools": specs})
+	})
 	mux.HandleFunc("/api/plugin/hook", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
@@ -774,30 +783,120 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("/api/lsp/diagnostics", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
-		writeJSON(w, http.StatusOK, lsp.CollectDiagnostics(r.Context(), dir))
+		diags := lsp.DefaultManager.CachedDiagnostics(dir)
+		diags = append(diags, lsp.CollectDiagnostics(r.Context(), dir)...)
+		if diags == nil {
+			diags = []lsp.Diagnostic{}
+		}
+		writeJSON(w, http.StatusOK, diags)
 	})
-	mux.HandleFunc("/api/lsp/symbols", func(w http.ResponseWriter, r *http.Request) {
+	resolveLSPFile := func(r *http.Request) (string, string, int, int, bool) {
 		dir := requestDirectory(r)
 		file := r.URL.Query().Get("file")
 		if file == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file query param required"})
-			return
+			return dir, "", 0, 0, false
 		}
 		if !filepath.IsAbs(file) {
 			file = filepath.Join(dir, file)
 		}
-		client, err := lsp.StartClient(r.Context(), dir, file)
+		line, col := 1, 1
+		if v := r.URL.Query().Get("line"); v != "" {
+			_, _ = fmt.Sscanf(v, "%d", &line)
+		}
+		if v := r.URL.Query().Get("col"); v != "" {
+			_, _ = fmt.Sscanf(v, "%d", &col)
+		}
+		return dir, file, line, col, true
+	}
+	mux.HandleFunc("/api/lsp/symbols", func(w http.ResponseWriter, r *http.Request) {
+		dir, file, _, _, ok := resolveLSPFile(r)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file query param required"})
+			return
+		}
+		client, err := lsp.DefaultManager.GetOrStart(r.Context(), dir, file)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"available": false, "error": err.Error(), "symbols": []any{}})
 			return
 		}
-		defer client.Close()
 		syms, err := client.DocumentSymbols(file)
 		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]any{"available": true, "error": err.Error(), "symbols": []any{}})
+			writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "error": err.Error(), "symbols": []any{}})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"available": true, "symbols": syms})
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "symbols": syms})
+	})
+	mux.HandleFunc("/api/lsp/hover", func(w http.ResponseWriter, r *http.Request) {
+		dir, file, line, col, ok := resolveLSPFile(r)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file query param required"})
+			return
+		}
+		client, err := lsp.DefaultManager.GetOrStart(r.Context(), dir, file)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": false, "error": err.Error(), "hover": ""})
+			return
+		}
+		txt, err := client.Hover(file, line, col)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "error": err.Error(), "hover": ""})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "hover": txt})
+	})
+	mux.HandleFunc("/api/lsp/definition", func(w http.ResponseWriter, r *http.Request) {
+		dir, file, line, col, ok := resolveLSPFile(r)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file query param required"})
+			return
+		}
+		client, err := lsp.DefaultManager.GetOrStart(r.Context(), dir, file)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": false, "error": err.Error(), "locations": []any{}})
+			return
+		}
+		locs, err := client.Definition(file, line, col)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "error": err.Error(), "locations": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "locations": locs})
+	})
+	mux.HandleFunc("/api/lsp/references", func(w http.ResponseWriter, r *http.Request) {
+		dir, file, line, col, ok := resolveLSPFile(r)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file query param required"})
+			return
+		}
+		client, err := lsp.DefaultManager.GetOrStart(r.Context(), dir, file)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": false, "error": err.Error(), "locations": []any{}})
+			return
+		}
+		locs, err := client.References(file, line, col)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "error": err.Error(), "locations": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "locations": locs})
+	})
+	mux.HandleFunc("/api/lsp/completion", func(w http.ResponseWriter, r *http.Request) {
+		dir, file, line, col, ok := resolveLSPFile(r)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file query param required"})
+			return
+		}
+		client, err := lsp.DefaultManager.GetOrStart(r.Context(), dir, file)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": false, "error": err.Error(), "items": []any{}})
+			return
+		}
+		items, err := client.Completion(file, line, col)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "error": err.Error(), "items": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "warm": true, "items": items})
 	})
 	mux.HandleFunc("/api/fs/watch", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
@@ -887,7 +986,8 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			id := db.NewID("pty")
 			// Try real /dev/ptmx interactive PTY first (Linux/Android Termux).
 			if lp, err := startLivePTY(id, title, cmdStr, body.Args, dir, body.Cols, body.Rows); err == nil {
-				if body.Command != "" && len(body.Args) == 0 {
+				isInteractiveShell := body.Command == "" || body.Command == "sh" || body.Command == "bash"
+				if !isInteractiveShell && len(body.Args) == 0 {
 					select {
 					case <-lp.doneCh:
 					case <-time.After(1500 * time.Millisecond):
@@ -1018,17 +1118,20 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			case http.MethodPost:
 				var body struct {
 					Input string `json:"input"`
+					Raw   bool   `json:"raw"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				if body.Input != "" {
 					if lp.snapshot().Status == "running" {
 						data := body.Input
-						if !strings.HasSuffix(data, "\n") {
+						if !body.Raw && !strings.HasSuffix(data, "\n") {
 							data += "\n"
 						}
 						_ = lp.writeInput(data)
-						time.Sleep(150 * time.Millisecond)
-					} else {
+						if !body.Raw {
+							time.Sleep(150 * time.Millisecond)
+						}
+					} else if !body.Raw {
 						cmd := exec.Command("sh", "-c", body.Input)
 						cmd.Dir = lp.dir
 						out, err := cmd.CombinedOutput()
@@ -1047,6 +1150,9 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 				livePTYMu.Lock()
 				delete(livePTYMap, id)
 				livePTYMu.Unlock()
+				ptyMu.Lock()
+				delete(ptyRegistry, id)
+				ptyMu.Unlock()
 				lp.closePTY()
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 			default:

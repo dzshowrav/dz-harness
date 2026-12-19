@@ -6,6 +6,8 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -410,6 +412,39 @@ func TestPromptHistoryUndoAndImagePreview(t *testing.T) {
 	preview := renderImageHalfBlocks(buf.Bytes(), 16, 8)
 	if !strings.Contains(preview, "▀") {
 		t.Fatalf("expected half-block image thumbnail, got %q", preview)
+	}
+
+	// Draft image thumbnail strip above prompt box
+	tmpImg := filepath.Join(t.TempDir(), "sample.png")
+	if err := os.WriteFile(tmpImg, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	strip := renderDraftImageStrip([]string{tmpImg}, 60, paletteForTheme("opencode"))
+	if len(strip) < 2 || !strings.Contains(stripANSI(strip[0]), "8x8") {
+		t.Fatalf("expected draft image strip with dimensions, got %v", strip)
+	}
+	if detectImageMIME("photo.webp") != "image/webp" {
+		t.Fatalf("expected image/webp MIME detection")
+	}
+
+	// Interactive Terminal & LSP modal rendering
+	m := &tuiModel{
+		width:     80,
+		height:    24,
+		pal:       paletteForTheme("opencode"),
+		ptyStatus: "running",
+		ptyOutput: "hello\x1b[32m world\x1b[0m\n",
+		ptyInput:  textinput.New(),
+		input:     newPromptEditor("Ask anything..."),
+		ready:     true,
+	}
+	termView := stripANSI(m.renderTerminalModal())
+	if !strings.Contains(termView, "LIVE") || !strings.Contains(termView, "hello world") {
+		t.Fatalf("unexpected terminal modal render:\n%s", termView)
+	}
+	lspView := stripANSI(m.renderLSPModal())
+	if !strings.Contains(lspView, "Probed Servers") || !strings.Contains(lspView, "Warm Active Sessions") {
+		t.Fatalf("unexpected LSP modal render:\n%s", lspView)
 	}
 }
 

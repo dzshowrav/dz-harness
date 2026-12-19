@@ -101,6 +101,8 @@ var builtinSlashCommands = []slashCmd{
 	{Name: "tools", Title: "Toggle tool output", Description: "Expand or collapse tool card details", Category: "Session", Keybind: "Ctrl+O"},
 	{Name: "attach", Title: "Attach file or image", Description: "Attach local file/image to next prompt", Category: "Prompt", HasArgs: true},
 	{Name: "subagents", Title: "Subagent sessions", Description: "Inspect child/subagent sessions live", Category: "Agent"},
+	{Name: "terminal", Aliases: []string{"pty", "term", "console"}, Title: "Interactive terminal", Description: "Open raw /dev/ptmx interactive shell modal", Category: "System", Keybind: "Alt+X"},
+	{Name: "lsp", Title: "LSP status", Description: "Inspect warm LSP servers & diagnostics", Category: "Agent"},
 	{Name: "keybinds", Title: "Keybindings", Description: "Remap TUI keyboard shortcuts", Category: "System"},
 	{Name: "mouse", Title: "Toggle mouse capture", Description: "Switch cell mouse vs native drag copy", Category: "System", Keybind: "Ctrl+L"},
 	{Name: "timeline", Title: "Jump to message", Description: "Jump to any turn in this session", Category: "Session"},

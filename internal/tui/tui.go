@@ -67,6 +67,8 @@ const (
 	overlaySubagents
 	overlayKeybinds
 	overlayVariants
+	overlayTerminal
+	overlayLSP
 )
 
 type animTickMsg struct{}
@@ -218,6 +220,12 @@ type tuiModel struct {
 	keybinds          map[string]string
 	keybindEdit       string
 	attachments       []string
+	ptyID             string
+	ptyStatus         string
+	ptyOutput         string
+	ptyScroll         int
+	ptyInput          textinput.Model
+	lspStatus         lspStatusMsg
 	subagents         []db.SessionInfo
 
 	eventCh chan tea.Msg
@@ -270,6 +278,11 @@ func Run(ctx context.Context, opts Options) error {
 	fiInput.Prompt = "> "
 	fiInput.PromptStyle = lipgloss.NewStyle().Foreground(pal.Primary).Bold(true)
 	fiInput.TextStyle = lipgloss.NewStyle().Foreground(pal.Text)
+
+	ptyIn := textinput.New()
+	ptyIn.Placeholder = "shell command (Enter run, Ctrl+C interrupt)..."
+	ptyIn.Prompt = ""
+	ptyIn.TextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#e6edf3"))
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -354,6 +367,7 @@ func Run(ctx context.Context, opts Options) error {
 		modelRef:       modelRef,
 		input:          ti,
 		filterInput:    fiInput,
+		ptyInput:       ptyIn,
 		spin:           sp,
 		eventCh:        make(chan tea.Msg, 128),
 	}
@@ -681,6 +695,28 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case subagentsLoadedMsg:
 		m.subagents = msg.Items
 
+	case ptyStateMsg:
+		if msg.Err != "" {
+			cmds = append(cmds, m.setToast("PTY: "+msg.Err))
+		} else {
+			if msg.Snap.ID != "" {
+				m.ptyID = msg.Snap.ID
+			}
+			m.ptyStatus = msg.Snap.Status
+			m.ptyOutput = msg.Snap.Output
+		}
+
+	case ptyTickMsg:
+		if m.overlay == overlayTerminal {
+			cmds = append(cmds, m.pollPTYCmd(), m.ptyTickCmd())
+		}
+
+	case lspStatusMsg:
+		m.lspStatus = msg
+		if msg.Err != "" {
+			cmds = append(cmds, m.setToast("LSP: "+msg.Err))
+		}
+
 	case loadedDataMsg:
 		m.models = msg.Models
 		m.agents = msg.Agents
@@ -985,6 +1021,14 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.submitText(val, &cmds)
 			return m, tea.Batch(cmds...)
 		default:
+			if msg.String() == "alt+x" {
+				cols := maxInt(40, minInt(90, m.width-10))
+				rows := maxInt(6, m.height-11)
+				m.overlay = overlayTerminal
+				m.ptyInput.Focus()
+				cmds = append(cmds, m.startOrRefreshPTYCmd(false, cols, rows), m.ptyTickCmd())
+				return m, tea.Batch(cmds...)
+			}
 			if m.matchActionKey(msg.String(), &cmds) {
 				return m, tea.Batch(cmds...)
 			}
@@ -1559,6 +1603,15 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 	case "subagents":
 		*cmds = append(*cmds, m.loadSubagentsCmd())
 		m.openOverlay(overlaySubagents)
+	case "terminal", "pty", "term", "console":
+		cols := maxInt(40, minInt(90, m.width-10))
+		rows := maxInt(6, m.height-11)
+		m.overlay = overlayTerminal
+		m.ptyInput.Focus()
+		*cmds = append(*cmds, m.startOrRefreshPTYCmd(false, cols, rows), m.ptyTickCmd())
+	case "lsp":
+		m.overlay = overlayLSP
+		*cmds = append(*cmds, m.loadLSPStatusCmd())
 	case "keybinds":
 		m.keybindEdit = ""
 		m.openOverlay(overlayKeybinds)
@@ -2005,6 +2058,19 @@ func (m *tuiModel) overlayItems() []overlayItem {
 }
 
 func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
+	if m.overlay == overlayTerminal {
+		return m.handleTerminalKey(msg, cmds)
+	}
+	if m.overlay == overlayLSP {
+		switch msg.String() {
+		case "esc", "q", "enter", "ctrl+c":
+			m.overlay = overlayNone
+			m.input.Focus()
+		case "r":
+			*cmds = append(*cmds, m.loadLSPStatusCmd(), m.setToast("Refreshing LSP..."))
+		}
+		return nil
+	}
 	if m.overlay == overlayInfo {
 		switch msg.String() {
 		case "esc", "enter", "q", "ctrl+c":
@@ -2533,10 +2599,13 @@ func (m *tuiModel) mainPaneWidth() int {
 }
 
 func (m *tuiModel) promptBoxHeight() int {
-	// 1 top half-block cap + optional attachment bar + input lines + inner spacer + 1 meta row + 1 bottom lip
+	// 1 top half-block cap + optional attachment bar + optional draft image thumb + input lines + inner spacer + 1 meta row + 1 bottom lip
 	attH := 0
 	if len(m.attachments) > 0 {
 		attH = 1
+		if thumbs := renderDraftImageStrip(m.attachments, m.mainPaneWidth()-4, m.pal); len(thumbs) > 0 {
+			attH += len(thumbs)
+		}
 	}
 	innerGap := 0
 	if m.height >= 20 {
@@ -2887,6 +2956,12 @@ func (m *tuiModel) renderSidebar(w, h int) string {
 }
 
 func (m *tuiModel) renderOverlay() string {
+	if m.overlay == overlayTerminal {
+		return m.renderTerminalModal()
+	}
+	if m.overlay == overlayLSP {
+		return m.renderLSPModal()
+	}
 	if m.overlay == overlayInfo {
 		return renderInfoModal(m.infoModal.Title, m.infoModal.Body, m.infoModal.Footer, m.width, m.pal)
 	}
@@ -3145,15 +3220,18 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 
 	inputLines := m.input.renderLines(m.pal, accent)
 	hasAbove, hasBelow := m.input.scrollIndicators()
+	var thumbLines []string
 	attH := 0
 	if len(m.attachments) > 0 {
 		attH = 1
+		thumbLines = renderDraftImageStrip(m.attachments, innerW-2, m.pal)
+		attH += len(thumbLines)
 	}
 	innerGap := 0
 	if m.height >= 20 {
 		innerGap = 1
 	}
-	totalBorderRows := 1 + attH + len(inputLines) + innerGap + 2 // top cap + att + input + gap + meta + bottom lip
+	totalBorderRows := 1 + attH + len(inputLines) + innerGap + 2 // top cap + att/thumbs + input + gap + meta + bottom lip
 	dimBar := mixColor(m.pal.BgPanel, accent, 0.35)
 	barIdx := 0
 	nextBar := func(glyph string) string {
@@ -3179,6 +3257,13 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 			padW = 0
 		}
 		rows = append(rows, nextBar("┃")+padBg.Render(" ")+barTxt+padBg.Render(strings.Repeat(" ", padW+1)))
+		for _, tl := range thumbLines {
+			tpad := innerW - 2 - lipgloss.Width(tl)
+			if tpad < 0 {
+				tpad = 0
+			}
+			rows = append(rows, nextBar("┃")+padBg.Render(" ")+tl+padBg.Render(strings.Repeat(" ", tpad+1)))
+		}
 	}
 
 	for i, ln := range inputLines {

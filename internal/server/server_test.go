@@ -398,4 +398,59 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"symbols"`) {
 		t.Fatalf("lsp symbols endpoint failed: %d %s", resp.StatusCode, string(raw))
 	}
+	for _, path := range []string{"/api/lsp/active", "/api/plugin/tools", "/api/lsp/hover?file=README.md", "/api/lsp/definition?file=README.md", "/api/lsp/references?file=README.md", "/api/lsp/completion?file=README.md"} {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		resp, raw = doReq(http.MethodGet, path+sep+"directory="+url.QueryEscape(work), nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s failed: %d %s", path, resp.StatusCode, string(raw))
+		}
+	}
+
+	// Sanitize LLM title helper
+	if got := sanitizeLLMTitle("  \"Fix Auth Middleware.\"\nextra line "); got != "Fix Auth Middleware" {
+		t.Fatalf("unexpected sanitized LLM title: %q", got)
+	}
+
+	// Interactive raw sh PTY: starts running immediately, accepts raw stdin & resize, cleans up on delete
+	resp, raw = doReq(http.MethodPost, "/api/pty?directory="+url.QueryEscape(work), map[string]any{
+		"title": "int-sh", "command": "sh", "cols": 80, "rows": 24,
+	})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"status":"running"`) {
+		t.Fatalf("interactive PTY failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var shPS struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &shPS)
+	resp, _ = doReq(http.MethodPost, "/api/pty/"+shPS.ID, map[string]any{"input": "echo live-pty-ok\n", "raw": true})
+	if resp.StatusCode != 200 {
+		t.Fatalf("interactive PTY raw write failed: %d", resp.StatusCode)
+	}
+	resp, _ = doReq(http.MethodPost, "/api/pty/"+shPS.ID+"/resize", map[string]any{"cols": 90, "rows": 28})
+	if resp.StatusCode != 200 {
+		t.Fatalf("interactive PTY resize failed: %d", resp.StatusCode)
+	}
+	resp, _ = doReq(http.MethodDelete, "/api/pty/"+shPS.ID, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("interactive PTY delete failed: %d", resp.StatusCode)
+	}
+
+	// Tunnel state persistence helper
+	ts := &TunnelState{PID: 999999, URL: "https://demo.trycloudflare.com", LocalURL: "http://127.0.0.1:4096", StartedAt: 1}
+	if err := SaveTunnelState(g, ts); err != nil {
+		t.Fatalf("SaveTunnelState failed: %v", err)
+	}
+	gotTS, err := ReadTunnelState(g)
+	if err != nil || gotTS.URL != ts.URL {
+		t.Fatalf("ReadTunnelState mismatch: %+v err=%v", gotTS, err)
+	}
+	if IsTunnelAlive(gotTS) {
+		t.Fatalf("expected bogus PID 999999 to report not alive")
+	}
+	if err := StopTunnel(g); err != nil {
+		t.Fatalf("StopTunnel failed: %v", err)
+	}
 }

@@ -946,11 +946,14 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				_ = s.Opts.Store.UpdateSession(sid, nil, nil, &body.Agent, nil)
 			}
 			// Auto-generate a concise session title from the first user message when untitled.
+			// Optimistic title applies immediately; LLM refines it asynchronously when available.
 			if strings.TrimSpace(ses.Title) == "" || strings.HasPrefix(ses.Title, "New session") {
 				if autoTitle := deriveSessionTitle(body.Text); autoTitle != "" {
 					ses.Title = autoTitle
 					_ = s.Opts.Store.UpdateSession(sid, &autoTitle, nil, nil, nil)
 					s.publish(Event{Type: "session.updated", Location: &db.LocationRef{Directory: ses.Location.Directory}, Data: map[string]any{"sessionID": sid, "title": autoTitle}})
+					sesCopy := *ses
+					go s.generateLLMTitle(&sesCopy, body.Text, autoTitle)
 				}
 			}
 			autoApprove := true
@@ -1247,6 +1250,61 @@ func deriveSessionTitle(text string) string {
 	return title
 }
 
+func sanitizeLLMTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if nl := strings.IndexAny(s, "\r\n"); nl >= 0 {
+		s = strings.TrimSpace(s[:nl])
+	}
+	s = strings.Trim(s, "\"'`*# ")
+	s = strings.TrimSuffix(s, ".")
+	if len(s) > 56 {
+		s = strings.TrimSpace(s[:53]) + "..."
+	}
+	return s
+}
+
+func truncateForHook(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+func (s *Server) generateLLMTitle(ses *db.SessionInfo, userText, optimisticTitle string) {
+	if s.llm == nil || ses == nil || strings.TrimSpace(userText) == "" {
+		return
+	}
+	if len(userText) > 800 {
+		userText = userText[:800]
+	}
+	cfg := s.configWithCredentials(ses.Location.Directory)
+	pid, mid := s.resolveSessionModel(ses, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	res, err := s.llm.Complete(ctx, pid, mid, cfg, []provider.Message{
+		{Role: "system", Content: "Generate a concise 3-6 word session title for the user's coding request. Output ONLY the plain title, no quotes, no markdown, no trailing period."},
+		{Role: "user", Content: userText},
+	}, nil, nil)
+	if err != nil {
+		return
+	}
+	refined := sanitizeLLMTitle(res.Text)
+	if refined == "" || refined == optimisticTitle {
+		return
+	}
+	// Do not overwrite if user manually renamed the session in the meantime.
+	cur, err := s.Opts.Store.GetSession(ses.ID)
+	if err != nil || cur == nil || cur.Title != optimisticTitle {
+		return
+	}
+	_ = s.Opts.Store.UpdateSession(ses.ID, &refined, nil, nil, nil)
+	s.publish(Event{
+		Type:     "session.updated",
+		Location: &db.LocationRef{Directory: ses.Location.Directory},
+		Data:     map[string]any{"sessionID": ses.ID, "title": refined, "llmTitle": true},
+	})
+}
+
 func (s *Server) subscriberCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1372,6 +1430,29 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	loc := &db.LocationRef{Directory: ses.Location.Directory}
 	s.publish(Event{Type: "session.inbox.delivered", Location: loc, Data: map[string]any{"sessionID": ses.ID, "inboxID": promptID}})
 	s.publish(Event{Type: "session.execution.started", Location: loc, Data: map[string]any{"sessionID": ses.ID}})
+	// Synchronous prompt.before plugin hooks (rewrite text, inject system note, or block execution).
+	extraSystem := ""
+	if pdir := plugin.RunPromptBefore(ctx, s.Opts.Global.Config, ses.Location.Directory, ses.ID, userText); pdir.Block {
+		s.publish(Event{
+			Type:     "session.execution.failed",
+			Location: loc,
+			Data: map[string]any{
+				"sessionID": ses.ID,
+				"error":     map[string]any{"type": "plugin", "message": pdir.Reason},
+			},
+		})
+		_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+			ID:        db.NewID("msg"),
+			SessionID: ses.ID,
+			Type:      "idle",
+			Outcome:   "failed",
+			Error:     map[string]any{"type": "plugin", "message": pdir.Reason},
+		})
+		return
+	} else {
+		userText = pdir.Text
+		extraSystem = pdir.System
+	}
 	go plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "prompt.started", map[string]any{"sessionID": ses.ID, "text": userText})
 
 	cfg := s.configWithCredentials(ses.Location.Directory)
@@ -1452,13 +1533,28 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 			}
 		}
 	}
+	if extraSystem != "" {
+		msgs = append(msgs, provider.Message{Role: "system", Content: extraSystem})
+	}
 	if len(msgs) == 0 || msgs[len(msgs)-1].Role != "user" {
 		msgs = append(msgs, provider.Message{Role: "user", Content: userText, Images: images})
-	} else if len(images) > 0 {
-		msgs[len(msgs)-1].Images = images
+	} else {
+		msgs[len(msgs)-1].Content = userText
+		if len(images) > 0 {
+			msgs[len(msgs)-1].Images = images
+		}
 	}
 
 	toolSpecs := tools.Specs()
+	customTools := map[string]plugin.CustomToolSpec{}
+	for _, ct := range plugin.DiscoverCustomTools(ctx, s.Opts.Global.Config, ses.Location.Directory) {
+		customTools[ct.Name] = ct
+		toolSpecs = append(toolSpecs, provider.ToolSpec{
+			Name:        ct.Name,
+			Description: ct.Description,
+			Parameters:  ct.Schema,
+		})
+	}
 	const maxSteps = 12
 	for step := 0; step < maxSteps; step++ {
 		asstID := db.NewID("msg")
@@ -1602,9 +1698,28 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 				}
 			}
 			if toolErr == nil {
-				_ = plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "tool.before", map[string]any{"sessionID": ses.ID, "name": tc.Name, "input": tc.Input})
-				out, meta, toolErr = tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
-				go plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "tool.after", map[string]any{"sessionID": ses.ID, "name": tc.Name, "error": toolErr != nil})
+				td := plugin.RunToolBefore(ctx, s.Opts.Global.Config, ses.Location.Directory, ses.ID, tc.Name, tc.Input)
+				if td.Block {
+					toolErr = fmt.Errorf("blocked by plugin: %s", td.Reason)
+				} else {
+					if td.Modified {
+						tc.Input = td.Input
+					}
+					t0 := time.Now()
+					if ct, isCustom := customTools[tc.Name]; isCustom {
+						out, toolErr = plugin.ExecuteCustomTool(ctx, ct, ses.Location.Directory, tc.Input)
+					} else {
+						out, meta, toolErr = tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
+					}
+					durMs := time.Since(t0).Milliseconds()
+					go plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "tool.after", map[string]any{
+						"sessionID":  ses.ID,
+						"name":       tc.Name,
+						"error":      toolErr != nil,
+						"durationMs": durMs,
+						"output":     truncateForHook(out, 1000),
+					})
+				}
 			}
 			if toolErr == nil && tc.Name == "todowrite" {
 				if todos, ok := meta["todos"]; ok {

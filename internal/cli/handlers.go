@@ -967,6 +967,9 @@ func handleServiceStatus(ctx *ParsedContext) int {
 		return 0
 	}
 	fmt.Println(ep.URL)
+	if st, err := server.ReadTunnelState(g); err == nil && server.IsTunnelAlive(st) {
+		fmt.Printf("tunnel: %s (PID %d)\n", st.URL, st.PID)
+	}
 	return 0
 }
 
@@ -1844,6 +1847,24 @@ func handlePair(ctx *ParsedContext) int {
 			fmt.Fprintln(os.Stderr, "Pairing requires the background service; run `dz-harness service unset disabled` first")
 			return 1
 		}
+		if ctx.FlagBool("stop") {
+			if err := server.StopTunnel(g); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			fmt.Println("Managed tunnel stopped.")
+			return 0
+		}
+		if ctx.FlagBool("status") {
+			st, err := server.ReadTunnelState(g)
+			if err != nil || !server.IsTunnelAlive(st) {
+				fmt.Println("tunnel: stopped")
+				return 0
+			}
+			uptime := time.Since(time.UnixMilli(st.StartedAt)).Round(time.Second)
+			fmt.Printf("tunnel: running\n  URL:    %s\n  Local:  %s\n  PID:    %d\n  Uptime: %s\n  Log:    %s\n", st.URL, st.LocalURL, st.PID, uptime, st.LogPath)
+			return 0
+		}
 		if ctx.FlagBool("remote") && ctx.FlagString("url") != "" {
 			fmt.Fprintln(os.Stderr, "--remote cannot be combined with --url")
 			return 1
@@ -1869,13 +1890,17 @@ func handlePair(ctx *ParsedContext) int {
 			base = u
 		}
 		if ctx.FlagBool("remote") {
-			tunnelURL, tunnelCmd, tErr := startCloudflaredTunnel(ep.URL)
+			st, reused, tErr := server.EnsureTunnel(g, ep.URL)
 			if tErr != nil {
 				fmt.Fprintln(os.Stderr, "Remote tunnel failed:", tErr)
 				fmt.Fprintln(os.Stderr, "Falling back to local link. Install cloudflared or pass --url.")
 			} else {
-				base = tunnelURL
-				fmt.Printf("\n  Cloudflare Tunnel active (PID %d): %s\n", tunnelCmd.Process.Pid, tunnelURL)
+				base = st.URL
+				mode := "started"
+				if reused {
+					mode = "reused"
+				}
+				fmt.Printf("\n  Cloudflare Tunnel %s (PID %d): %s\n  Manage: dz-harness pair --status | dz-harness pair --stop\n", mode, st.PID, st.URL)
 			}
 		}
 		link := strings.TrimRight(base, "/") + "/auth/connect/" + pairing.Code
@@ -1883,48 +1908,6 @@ func handlePair(ctx *ParsedContext) int {
 		fmt.Printf("  Open a link to connect. Links work once and expire in %d minutes.\n\n  %s\n\n", pairing.ExpiresIn/60, link)
 		return 0
 	})
-}
-
-func startCloudflaredTunnel(localURL string) (string, *exec.Cmd, error) {
-	bin, err := exec.LookPath("cloudflared")
-	if err != nil {
-		return "", nil, fmt.Errorf("cloudflared not found in PATH")
-	}
-	cmd := exec.Command(bin, "tunnel", "--url", localURL)
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return "", nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return "", nil, err
-	}
-	urlCh := make(chan string, 1)
-	go func() {
-		buf := make([]byte, 4096)
-		var acc string
-		for {
-			n, rerr := stderr.Read(buf)
-			if n > 0 {
-				acc += string(buf[:n])
-				for _, tok := range strings.Fields(acc) {
-					if strings.HasPrefix(tok, "https://") && strings.Contains(tok, ".trycloudflare.com") {
-						urlCh <- strings.TrimRight(tok, "|,.)")
-						return
-					}
-				}
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
-	select {
-	case u := <-urlCh:
-		return u, cmd, nil
-	case <-time.After(15 * time.Second):
-		_ = cmd.Process.Kill()
-		return "", nil, fmt.Errorf("timed out waiting for trycloudflare.com URL")
-	}
 }
 
 func detectInstallMethod() (string, string) {

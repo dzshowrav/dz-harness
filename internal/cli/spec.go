@@ -572,7 +572,9 @@ func BuildRootSpec() *CommandSpec {
 				Description: "Print one-time links to connect a browser or app",
 				Flags: []FlagSpec{
 					{Name: "url", Kind: FlagString, Description: "Use an external HTTP(S) server URL in pairing links", Validate: validateURLFlag},
-					{Name: "remote", Kind: FlagBool, Description: "Pair through the OpenTunnel remote address, enabling remote access if needed (exposes the server to the internet)"},
+					{Name: "remote", Kind: FlagBool, Description: "Pair through a managed Cloudflare Tunnel remote address (exposes the server to the internet)"},
+					{Name: "status", Kind: FlagBool, Description: "Show active managed Cloudflare Tunnel status"},
+					{Name: "stop", Kind: FlagBool, Description: "Stop the active managed Cloudflare Tunnel"},
 					{Name: "yes", Alias: "y", Kind: FlagBool, Description: "Accept exposing the server to the internet when --remote enables remote access for the first time (required without an interactive terminal)"},
 				},
 				Handler: handlePair,

@@ -127,6 +127,7 @@ func StopService(g paths.Global) error {
 		}
 	}
 	_ = os.Remove(regFile)
+	_ = StopTunnel(g)
 	return nil
 }
 
