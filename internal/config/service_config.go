@@ -79,9 +79,9 @@ func DefaultServicePort(ch string) int {
 	var port int
 	switch ch {
 	case "latest", "dev", "beta", "next":
-		port = 0xc0de
+		port = 0xd200 // 53760 — distinct from opencode's 49374
 	case "local":
-		port = 0xc0df
+		port = 0xd201
 	default:
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(ch))

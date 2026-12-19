@@ -216,11 +216,14 @@ func handleServe(ctx *ParsedContext) int {
 			hostname = "127.0.0.1"
 		}
 
+		explicitPort := false
 		port := 0
 		if p, ok := ctx.FlagInt("port"); ok {
 			port = p
+			explicitPort = true
 		} else if svcCfg.Port != nil {
 			port = *svcCfg.Port
+			explicitPort = true
 		} else if isService {
 			port = config.DefaultServicePort(version.Channel)
 		}
@@ -243,7 +246,7 @@ func handleServe(ctx *ParsedContext) int {
 			mode = "stdio"
 		}
 
-		srv, err := server.Start(server.Options{
+		srvOpts := server.Options{
 			Mode:      mode,
 			Hostname:  hostname,
 			Port:      port,
@@ -253,7 +256,12 @@ func handleServe(ctx *ParsedContext) int {
 			Store:     store,
 			RegFile:   regFile,
 			ServiceID: db.NewID("svc"),
-		})
+		}
+		srv, err := server.Start(srvOpts)
+		if err != nil && !explicitPort && port != 0 {
+			srvOpts.Port = 0
+			srv, err = server.Start(srvOpts)
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
