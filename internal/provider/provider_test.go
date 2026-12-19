@@ -426,7 +426,7 @@ func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
 	c := NewClient()
 
 	// 1. Gemini SSE streaming thoughts + includeThoughts on default level for Gemini thinking model + 400 fallback for non-thinking model
-	var gemReq1, gemReq2 map[string]any
+	var gemReq1, gemReq2, gemReq3 map[string]any
 	gemCalls := 0
 	gem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gemCalls++
@@ -443,6 +443,12 @@ func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
 		}
 		if gemCalls == 2 {
 			_ = json.Unmarshal(b, &gemReq2)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"thinkingBudget is not enabled for this model."}}`))
+			return
+		}
+		if gemCalls == 3 {
+			_ = json.Unmarshal(b, &gemReq3)
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":{"message":"Thinking is not enabled for this model."}}`))
 			return
@@ -472,8 +478,14 @@ func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
 		"thinking": true,
 		"provider": map[string]any{"google": map[string]any{"api": gem.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}},
 	}, []Message{{Role: "user", Content: "hi"}}, nil, nil)
-	if err != nil || resG2.Text != "fallback ok" || gemCalls != 3 {
-		t.Fatalf("expected automatic retry without thinkingConfig on 400, got calls=%d res=%+v err=%v", gemCalls, resG2, err)
+	if err != nil || resG2.Text != "fallback ok" || gemCalls != 4 {
+		t.Fatalf("expected staged automatic retry without thinkingConfig on 400, got calls=%d res=%+v err=%v", gemCalls, resG2, err)
+	}
+	if tc := gemReq1["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any); tc["thinkingLevel"] != "MEDIUM" || tc["includeThoughts"] != true {
+		t.Fatalf("expected thinkingLevel=MEDIUM and includeThoughts=true for gemini-4-hydrogen, got %#v", gemReq1)
+	}
+	if tc3 := gemReq3["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any); tc3["includeThoughts"] != true || tc3["thinkingBudget"] != nil {
+		t.Fatalf("expected stage-1 retry to preserve includeThoughts=true without thinkingBudget, got %#v", gemReq3)
 	}
 
 	// 2. OpenAI-compatible: <thinking> tag + delta.thinking + 400 include_reasoning fallback

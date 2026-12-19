@@ -205,14 +205,42 @@ func variantBudget(variant string) (effort string, budget int) {
 	}
 }
 
-// thinkingModelSupport checks whether a model ID natively supports reasoning / thinking output.
+// isGeminiThinkingModel checks whether a Gemini model ID supports thinking summaries.
 func isGeminiThinkingModel(modelID string) bool {
 	ml := strings.ToLower(modelID)
 	return strings.Contains(ml, "gemini-2.5") ||
 		strings.Contains(ml, "gemini-3") ||
 		strings.Contains(ml, "gemini-4") ||
+		strings.Contains(ml, "flash-latest") ||
+		strings.Contains(ml, "pro-latest") ||
 		strings.Contains(ml, "thinking") ||
 		strings.Contains(ml, "hydrogen")
+}
+
+// isGeminiThinkingLevelModel returns true for Gemini 3.x/4.x/-latest models that prefer thinkingLevel over thinkingBudget.
+func isGeminiThinkingLevelModel(modelID string) bool {
+	ml := strings.ToLower(modelID)
+	return strings.Contains(ml, "gemini-3") ||
+		strings.Contains(ml, "gemini-4") ||
+		strings.Contains(ml, "flash-latest") ||
+		strings.Contains(ml, "pro-latest") ||
+		strings.Contains(ml, "hydrogen") ||
+		strings.Contains(ml, "neon") ||
+		strings.Contains(ml, "carbon") ||
+		strings.Contains(ml, "argon")
+}
+
+func geminiThinkingLevel(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none", "off", "minimal":
+		return "MINIMAL"
+	case "low":
+		return "LOW"
+	case "high", "xhigh", "max":
+		return "HIGH"
+	default:
+		return "MEDIUM"
+	}
 }
 
 func isAnthropicThinkingModel(modelID string) bool {
@@ -871,7 +899,21 @@ func (c *Client) completeGemini(
 		})
 	}
 	payload := map[string]any{"contents": contents}
-	if effort, budget := variantBudget(variant); effort == "none" {
+	effort, budget := variantBudget(variant)
+	if isGeminiThinkingLevelModel(modelID) {
+		if effort == "none" {
+			payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+				"thinkingLevel":   "MINIMAL",
+				"includeThoughts": false,
+			}}
+		} else if effort != "" || thinkingEnabled {
+			lvl := geminiThinkingLevel(effort)
+			payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+				"thinkingLevel":   lvl,
+				"includeThoughts": thinkingEnabled,
+			}}
+		}
+	} else if effort == "none" {
 		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 0}}
 	} else if budget > 0 {
 		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
@@ -915,21 +957,43 @@ func (c *Client) completeGemini(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusBadRequest {
+	for retry := 0; retry < 2 && resp.StatusCode == http.StatusBadRequest; retry++ {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		errLower := strings.ToLower(string(errBody))
-		if strings.Contains(errLower, "thinking") || strings.Contains(errLower, "includethoughts") {
-			_ = resp.Body.Close()
-			delete(payload, "generationConfig")
-			body, _ = json.Marshal(payload)
-			resp, err = c.doJSONWithRetry(ctx, endpoint, body, nil)
-			if err != nil {
-				return CompletionResult{}, err
-			}
-			defer resp.Body.Close()
-		} else {
+		if !strings.Contains(errLower, "thinking") && !strings.Contains(errLower, "includethoughts") {
 			return CompletionResult{}, formatProviderError("gemini", resp.StatusCode, errBody)
 		}
+		_ = resp.Body.Close()
+		gc, _ := payload["generationConfig"].(map[string]any)
+		tc, _ := gc["thinkingConfig"].(map[string]any)
+		if _, hasLevel := tc["thinkingLevel"]; hasLevel && retry == 0 {
+			// Fallback: swap thinkingLevel -> thinkingBudget (or includeThoughts only) without dropping includeThoughts.
+			if budget > 0 {
+				payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+					"thinkingBudget":  budget,
+					"includeThoughts": thinkingEnabled,
+				}}
+			} else if thinkingEnabled {
+				payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+					"includeThoughts": true,
+				}}
+			} else {
+				delete(payload, "generationConfig")
+			}
+		} else if _, hasBudget := tc["thinkingBudget"]; hasBudget && thinkingEnabled && retry == 0 {
+			// Fallback: preserve includeThoughts while letting Gemini pick dynamic thinking budget.
+			payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+				"includeThoughts": true,
+			}}
+		} else {
+			delete(payload, "generationConfig")
+		}
+		body, _ = json.Marshal(payload)
+		resp, err = c.doJSONWithRetry(ctx, endpoint, body, nil)
+		if err != nil {
+			return CompletionResult{}, err
+		}
+		defer resp.Body.Close()
 	}
 
 	if resp.StatusCode >= 400 {
@@ -1011,10 +1075,10 @@ func (c *Client) completeGemini(
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			if !strings.HasPrefix(line, "data:") {
 				continue
 			}
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data == "" || data == "[DONE]" {
 				continue
 			}
