@@ -54,6 +54,19 @@ type Options struct {
 	ServiceID string
 }
 
+// pendingPermission tracks an interactive permission prompt awaiting client reply.
+type pendingPermission struct {
+	ID        string         `json:"id"`
+	SessionID string         `json:"sessionID,omitempty"`
+	ProjectID string         `json:"projectID,omitempty"`
+	Action    string         `json:"action"`
+	Resource  string         `json:"resource"`
+	Reason    string         `json:"reason,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+	Created   int64          `json:"timeCreated"`
+	replyCh   chan string    `json:"-"`
+}
+
 // Server hosts OpenCode's v2 HTTP API and session execution engine.
 type Server struct {
 	Opts     Options
@@ -63,11 +76,13 @@ type Server struct {
 	httpSrv  *http.Server
 	llm      *provider.Client
 
-	mu       sync.RWMutex
-	subs     map[chan Event]struct{}
-	active   map[string]context.CancelFunc
-	pairing  map[string]int64
-	machines map[string]int64
+	mu           sync.RWMutex
+	subs         map[chan Event]struct{}
+	active       map[string]context.CancelFunc
+	pairing      map[string]int64
+	machines     map[string]int64
+	permMu       sync.Mutex
+	pendingPerms map[string]*pendingPermission
 }
 
 // Start creates and starts listening on the HTTP v2 API server.
@@ -97,11 +112,12 @@ func Start(opts Options) (*Server, error) {
 		Auth:     AuthConfig{Username: "opencode", Password: opts.Password},
 		URL:      srvURL,
 		listener: ln,
-		llm:      provider.NewClient(),
-		subs:     map[chan Event]struct{}{},
-		active:   map[string]context.CancelFunc{},
-		pairing:  map[string]int64{},
-		machines: map[string]int64{},
+		llm:          provider.NewClient(),
+		subs:         map[chan Event]struct{}{},
+		active:       map[string]context.CancelFunc{},
+		pairing:      map[string]int64{},
+		machines:     map[string]int64{},
+		pendingPerms: map[string]*pendingPermission{},
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -909,6 +925,49 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			}
 			out, _ := exec.Command("git", "-C", ses.Location.Directory, "diff").Output()
 			writeJSON(w, http.StatusOK, map[string]any{"diff": string(out)})
+		case "revert":
+			if _, err := s.Opts.Store.GetSession(sid); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+				return
+			}
+			switch r.Method {
+			case http.MethodPost:
+				reverted, remaining, err := s.Opts.Store.RevertSessionLastTurn(sid)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"reverted": reverted, "messages": remaining})
+			case http.MethodDelete:
+				restored, all, err := s.Opts.Store.UnrevertSession(sid)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"restored": restored, "messages": all})
+			default:
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			}
+		case "todo":
+			ses, err := s.Opts.Store.GetSession(sid)
+			if err != nil || ses == nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "Session not found"})
+				return
+			}
+			if r.Method == http.MethodPut || r.Method == http.MethodPost {
+				var body struct {
+					Todos []map[string]any `json:"todos"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				tools.SetTodos(ses.Location.Directory, body.Todos)
+				s.publish(Event{Type: "todo.updated", Location: &db.LocationRef{Directory: ses.Location.Directory}, Data: map[string]any{"sessionID": sid, "todos": body.Todos}})
+				writeJSON(w, http.StatusOK, map[string]any{"todos": body.Todos})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"todos": tools.GetTodos(ses.Location.Directory)})
 		case "shell":
 			ses, err := s.Opts.Store.GetSession(sid)
 			if err != nil || ses == nil {
@@ -1035,7 +1094,60 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 			Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0},
 		})
 
-		res, err := s.llm.Complete(ctx, providerID, modelID, cfg, msgs, toolSpecs, nil)
+		stepStart := time.Now()
+		var streamedChars int64
+		var textSent, reasonSent bool
+		onDelta := func(kind, delta string) {
+			if delta == "" {
+				return
+			}
+			streamedChars += int64(len(delta))
+			elapsedMs := time.Since(stepStart).Milliseconds()
+			tps := 0.0
+			if elapsedMs > 0 {
+				tps = (float64(streamedChars) / 4.0) / (float64(elapsedMs) / 1000.0)
+			}
+			if kind == "reasoning" {
+				reasonSent = true
+				s.publish(Event{
+					Type:     "session.reasoning.delta",
+					Location: loc,
+					Data: map[string]any{
+						"sessionID":          ses.ID,
+						"assistantMessageID": asstID,
+						"ordinal":            0,
+						"delta":              delta,
+						"elapsedMs":          elapsedMs,
+						"tps":                tps,
+					},
+				})
+				return
+			}
+			textSent = true
+			s.publish(Event{
+				Type:     "session.text.delta",
+				Location: loc,
+				Data: map[string]any{
+					"sessionID":          ses.ID,
+					"assistantMessageID": asstID,
+					"ordinal":            0,
+					"delta":              delta,
+					"elapsedMs":          elapsedMs,
+					"tps":                tps,
+				},
+			})
+		}
+
+		res, err := s.llm.Complete(ctx, providerID, modelID, cfg, msgs, toolSpecs, onDelta)
+		stepElapsedMs := time.Since(stepStart).Milliseconds()
+		stepTPS := 0.0
+		if stepElapsedMs > 0 {
+			tokEst := float64(res.OutputTokens)
+			if tokEst <= 0 {
+				tokEst = float64(len(res.Text)+len(res.Reasoning)) / 4.0
+			}
+			stepTPS = tokEst / (float64(stepElapsedMs) / 1000.0)
+		}
 		if err != nil {
 			s.publish(Event{
 				Type:     "session.execution.failed",
@@ -1059,14 +1171,14 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 			s.publish(Event{
 				Type:     "session.reasoning.ended",
 				Location: loc,
-				Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0, "text": res.Reasoning},
+				Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0, "text": res.Reasoning, "streamed": reasonSent},
 			})
 		}
 		if res.Text != "" {
 			s.publish(Event{
 				Type:     "session.text.ended",
 				Location: loc,
-				Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0, "text": res.Text},
+				Data:     map[string]any{"sessionID": ses.ID, "assistantMessageID": asstID, "ordinal": 0, "text": res.Text, "streamed": textSent},
 			})
 		}
 
@@ -1091,6 +1203,24 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 				},
 			})
 			out, meta, toolErr := tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
+			if toolErr == nil && tc.Name == "todowrite" {
+				if todos, ok := meta["todos"]; ok {
+					s.publish(Event{
+						Type:     "todo.updated",
+						Location: loc,
+						Data:     map[string]any{"sessionID": ses.ID, "todos": todos},
+					})
+				}
+			}
+			if toolErr == nil && tc.Name == "question" {
+				if qs, ok := meta["questions"]; ok {
+					s.publish(Event{
+						Type:     "question.requested",
+						Location: loc,
+						Data:     map[string]any{"sessionID": ses.ID, "id": tc.ID, "questions": qs},
+					})
+				}
+			}
 			if toolErr != nil {
 				s.publish(Event{
 					Type:     "session.tool.failed",
@@ -1154,6 +1284,8 @@ func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
 				"finish":             res.FinishReason,
 				"cost":               0,
 				"tokens":             toks,
+				"elapsedMs":          stepElapsedMs,
+				"tps":                stepTPS,
 			},
 		})
 		if len(res.ToolCalls) == 0 {

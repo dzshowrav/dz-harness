@@ -383,3 +383,175 @@ func (s *Store) SpaceSync(space string) (map[string]any, error) {
 	}
 	return out, rows.Err()
 }
+
+// RevertSessionLastTurn removes the last user+assistant turn (or trailing messages
+// back to and including the last user message) and stacks them in session_v2.revert
+// so UnrevertSession can restore them across restarts.
+func (s *Store) RevertSessionLastTurn(sessionID string) (reverted []SessionMessage, remaining []SessionMessage, err error) {
+	msgs, err := s.ListMessages(sessionID, false, 10000)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Strip trailing idle records from the boundary search, but remove them along with the turn.
+	cut := len(msgs)
+	for cut > 0 && msgs[cut-1].Type == "idle" {
+		cut--
+	}
+	if cut == 0 {
+		return nil, msgs, nil
+	}
+	// Walk backward to the start of the last turn (last user message, or just the last message).
+	start := cut - 1
+	for start >= 0 && msgs[start].Type != "user" {
+		start--
+	}
+	if start < 0 {
+		start = cut - 1
+	}
+	toRevert := make([]SessionMessage, len(msgs[start:]))
+	copy(toRevert, msgs[start:])
+
+	var stack [][]SessionMessage
+	var rawRevert sql.NullString
+	_ = s.SQL.QueryRow(`SELECT revert FROM session_v2 WHERE id = ?`, sessionID).Scan(&rawRevert)
+	if rawRevert.Valid && rawRevert.String != "" {
+		_ = json.Unmarshal([]byte(rawRevert.String), &stack)
+	}
+	stack = append(stack, toRevert)
+	stackBytes, _ := json.Marshal(stack)
+
+	tx, err := s.SQL.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, m := range toRevert {
+		if _, err := tx.Exec(`DELETE FROM session_message WHERE id = ? AND session_id = ?`, m.ID, sessionID); err != nil {
+			return nil, nil, err
+		}
+	}
+	now := time.Now().UnixMilli()
+	if _, err := tx.Exec(`UPDATE session_v2 SET revert = ?, time_updated = ? WHERE id = ?`, string(stackBytes), now, sessionID); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	rem := make([]SessionMessage, start)
+	copy(rem, msgs[:start])
+	return toRevert, rem, nil
+}
+
+// UnrevertSession pops the most recently reverted turn from session_v2.revert and restores it.
+func (s *Store) UnrevertSession(sessionID string) (restored []SessionMessage, all []SessionMessage, err error) {
+	var rawRevert sql.NullString
+	if err := s.SQL.QueryRow(`SELECT revert FROM session_v2 WHERE id = ?`, sessionID).Scan(&rawRevert); err != nil {
+		return nil, nil, err
+	}
+	if !rawRevert.Valid || rawRevert.String == "" {
+		msgs, err := s.ListMessages(sessionID, false, 10000)
+		return nil, msgs, err
+	}
+	var stack [][]SessionMessage
+	if err := json.Unmarshal([]byte(rawRevert.String), &stack); err != nil || len(stack) == 0 {
+		msgs, err := s.ListMessages(sessionID, false, 10000)
+		return nil, msgs, err
+	}
+	restored = stack[len(stack)-1]
+	stack = stack[:len(stack)-1]
+	var nextRevert any
+	if len(stack) > 0 {
+		b, _ := json.Marshal(stack)
+		nextRevert = string(b)
+	}
+	for _, m := range restored {
+		m.SessionID = sessionID
+		if err := s.AppendMessage(m); err != nil {
+			return nil, nil, err
+		}
+	}
+	_, _ = s.SQL.Exec(`UPDATE session_v2 SET revert = ?, time_updated = ? WHERE id = ?`, nextRevert, time.Now().UnixMilli(), sessionID)
+	msgs, err := s.ListMessages(sessionID, false, 10000)
+	return restored, msgs, err
+}
+
+// ArtifactRecord represents a row in the SQLite `artifact` table.
+type ArtifactRecord struct {
+	ID          string   `json:"id"`
+	ProjectID   string   `json:"projectID"`
+	SessionID   string   `json:"sessionID,omitempty"`
+	Directory   string   `json:"directory"`
+	Provider    string   `json:"provider"`
+	Title       string   `json:"title"`
+	Entry       string   `json:"entry"`
+	URL         string   `json:"url"`
+	Visibility  string   `json:"visibility,omitempty"`
+	Destination string   `json:"destination,omitempty"`
+	Manifest    string   `json:"manifest,omitempty"`
+	Time        TimeSpan `json:"time"`
+}
+
+func (s *Store) ListArtifacts(projectID, sessionID string) ([]ArtifactRecord, error) {
+	q := `SELECT id, project_id, COALESCE(session_id, ''), directory, provider, title, entry, url, COALESCE(visibility, ''), COALESCE(destination, ''), manifest, time_created, time_updated FROM artifact WHERE 1=1`
+	var args []any
+	if projectID != "" {
+		q += ` AND project_id = ?`
+		args = append(args, projectID)
+	}
+	if sessionID != "" {
+		q += ` AND session_id = ?`
+		args = append(args, sessionID)
+	}
+	rows, err := s.SQL.Query(q+` ORDER BY time_updated DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ArtifactRecord{}
+	for rows.Next() {
+		var r ArtifactRecord
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.SessionID, &r.Directory, &r.Provider, &r.Title, &r.Entry, &r.URL, &r.Visibility, &r.Destination, &r.Manifest, &r.Time.Created, &r.Time.Updated); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateArtifact(a ArtifactRecord) (ArtifactRecord, error) {
+	if a.ID == "" {
+		a.ID = NewID("art")
+	}
+	if a.Provider == "" {
+		a.Provider = "local"
+	}
+	if a.Manifest == "" {
+		a.Manifest = `{"spa":false,"bindings":[],"crons":[]}`
+	}
+	now := time.Now().UnixMilli()
+	a.Time = TimeSpan{Created: now, Updated: now}
+	_, err := s.SQL.Exec(`INSERT INTO artifact (id, project_id, session_id, directory, provider, title, entry, url, visibility, destination, manifest, time_created, time_updated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.ProjectID, nullableStr(a.SessionID), a.Directory, a.Provider, a.Title, a.Entry, a.URL, nullableStr(a.Visibility), nullableStr(a.Destination), a.Manifest, now, now)
+	return a, err
+}
+
+func (s *Store) DeleteArtifact(id string) error {
+	_, err := s.SQL.Exec(`DELETE FROM artifact WHERE id = ?`, id)
+	return err
+}
+
+// SavePermissionRule persists an "always allow" permission decision to SQLite.
+func (s *Store) SavePermissionRule(projectID, action, resource string) (PermissionRuleRecord, error) {
+	now := time.Now().UnixMilli()
+	id := NewID("prm")
+	_, err := s.SQL.Exec(`INSERT INTO permission (id, project_id, action, resource, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)`,
+		id, projectID, action, resource, now, now)
+	return PermissionRuleRecord{
+		ID:        id,
+		ProjectID: projectID,
+		Action:    action,
+		Resource:  resource,
+		Time:      TimeSpan{Created: now, Updated: now},
+	}, err
+}

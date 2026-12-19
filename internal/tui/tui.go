@@ -59,7 +59,26 @@ const (
 	overlayTimeline
 	overlayFind
 	overlayInfo
+	overlayDiff
+	overlayPermission
+	overlayQuestion
 )
+
+type animTickMsg struct{}
+
+type permPromptState struct {
+	ID        string
+	SessionID string
+	Action    string
+	Resource  string
+	Reason    string
+}
+
+type questionItem struct {
+	Header   string
+	Question string
+	Options  []string
+}
 
 type chatTool struct {
 	ID     string
@@ -163,6 +182,27 @@ type tuiModel struct {
 
 	reverted []chatEntry
 
+	animations     bool
+	spinnerStyle   string
+	sound          bool
+	showTPS        bool
+	renderMarkdown bool
+	expandTools    bool
+	animFrame      int
+	toastStart     time.Time
+	streamStart    time.Time
+	streamChars    int
+	liveTPS        float64
+
+	entryLineOffsets []int
+	findQuery        string
+	diffText         string
+	diffScroll       int
+	openTabs         []db.SessionInfo
+	permPrompt       *permPromptState
+	questionItems    []questionItem
+	activeTodos      []map[string]any
+
 	eventCh chan tea.Msg
 }
 
@@ -234,24 +274,54 @@ func Run(ctx context.Context, opts Options) error {
 	if savedSB, ok := cliCfg["sidebar"].(bool); ok && !opts.Mini {
 		sidebar = savedSB
 	}
+	animations := true
+	if v, ok := cliCfg["animations"].(bool); ok {
+		animations = v
+	}
+	spinnerStyle := "block-soft-slide"
+	if v, ok := cliCfg["spinner"].(string); ok && v != "" {
+		spinnerStyle = v
+	}
+	sound := false
+	if v, ok := cliCfg["sound"].(bool); ok {
+		sound = v
+	}
+	showTPS := true
+	if v, ok := cliCfg["tps"].(bool); ok {
+		showTPS = v
+	}
+	renderMD := true
+	if v, ok := cliCfg["markdown"].(bool); ok {
+		renderMD = v
+	}
+	expandTools := false
+	if v, ok := cliCfg["expandTools"].(bool); ok {
+		expandTools = v
+	}
 
 	m := &tuiModel{
-		ctx:         ctx,
-		opts:        opts,
-		dir:         dir,
-		pal:         pal,
-		themeName:   themeName,
-		cliPath:     cliPath,
-		cliCfg:      cliCfg,
-		width:       80,
-		height:      24,
-		sidebar:     sidebar,
-		agentName:   agentName,
-		modelRef:    modelRef,
-		input:       ti,
-		filterInput: fiInput,
-		spin:        sp,
-		eventCh:     make(chan tea.Msg, 128),
+		ctx:            ctx,
+		opts:           opts,
+		dir:            dir,
+		pal:            pal,
+		themeName:      themeName,
+		cliPath:        cliPath,
+		cliCfg:         cliCfg,
+		width:          80,
+		height:         24,
+		sidebar:        sidebar,
+		animations:     animations,
+		spinnerStyle:   spinnerStyle,
+		sound:          sound,
+		showTPS:        showTPS,
+		renderMarkdown: renderMD,
+		expandTools:    expandTools,
+		agentName:      agentName,
+		modelRef:       modelRef,
+		input:          ti,
+		filterInput:    fiInput,
+		spin:           sp,
+		eventCh:        make(chan tea.Msg, 128),
 	}
 	m.resizeLayout()
 	m.refreshViewport()
@@ -268,14 +338,28 @@ func Run(ctx context.Context, opts Options) error {
 	return runErr
 }
 
+func (m *tuiModel) animTickCmd() tea.Cmd {
+	d := 80 * time.Millisecond
+	if !m.busy && m.toastText == "" {
+		d = 220 * time.Millisecond
+	}
+	return tea.Tick(d, func(time.Time) tea.Msg {
+		return animTickMsg{}
+	})
+}
+
 func (m *tuiModel) Init() tea.Cmd {
-	return tea.Batch(
+	cmds := []tea.Cmd{
 		m.spin.Tick,
 		textinput.Blink,
 		m.bootstrapCmd(),
 		m.loadExtrasCmd(),
 		m.listenSSECmd(),
-	)
+	}
+	if m.animations {
+		cmds = append(cmds, m.animTickCmd())
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *tuiModel) bootstrapCmd() tea.Cmd {
@@ -500,7 +584,29 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
+		if m.busy {
+			m.animFrame++
+			m.refreshViewport()
+		}
 		cmds = append(cmds, cmd)
+
+	case animTickMsg:
+		if m.animations {
+			m.animFrame++
+			if m.busy || len(m.entries) == 0 {
+				m.refreshViewport()
+			}
+			cmds = append(cmds, m.animTickCmd())
+		}
+
+	case diffLoadedMsg:
+		if msg.Err != "" {
+			cmds = append(cmds, m.setToast("Diff error: "+msg.Err))
+		} else {
+			m.diffText = msg.Diff
+			m.diffScroll = 0
+			m.overlay = overlayDiff
+		}
 
 	case loadedDataMsg:
 		m.models = msg.Models
@@ -521,6 +627,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.Session.Model != nil && msg.Session.Model.ProviderID != "" {
 				m.modelRef = msg.Session.Model.ProviderID + "/" + msg.Session.Model.ID
 			}
+			m.trackTab(msg.Session)
 		}
 		m.entries = nil
 		for _, hm := range msg.Messages {
@@ -609,6 +716,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sessionID = msg.Session.ID
 			m.sesTitle = msg.Session.Title
 			m.entries = nil
+			m.trackTab(*msg.Session)
 			m.refreshViewport()
 		}
 		if msg.InfoDlg != nil {
@@ -775,6 +883,21 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resizeLayout()
 			m.refreshViewport()
 			return m, nil
+		case "ctrl+o":
+			m.expandTools = !m.expandTools
+			m.saveCLISetting("expandTools", m.expandTools)
+			m.refreshViewport()
+			cmds = append(cmds, m.setToast(fmt.Sprintf("Tool output expanded: %v", m.expandTools)))
+			return m, tea.Batch(cmds...)
+		case "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9":
+			idx := int(msg.String()[4] - '1')
+			if idx >= 0 && idx < len(m.openTabs) {
+				target := m.openTabs[idx].ID
+				if target != "" && target != m.sessionID {
+					cmds = append(cmds, m.loadSessionCmd(target))
+					return m, tea.Batch(cmds...)
+				}
+			}
 		case "pgup":
 			m.viewport.PageUp()
 			return m, nil
@@ -833,6 +956,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
 	m.busy = true
+	m.streamStart = time.Now()
+	m.streamChars = 0
+	m.liveTPS = 0
 	m.entries = append(m.entries, chatEntry{
 		Role:      "user",
 		Text:      text,
@@ -840,6 +966,9 @@ func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
 	})
 	m.refreshViewport()
 	*cmds = append(*cmds, m.sendPromptCmd(text))
+	if m.animations {
+		*cmds = append(*cmds, m.animTickCmd())
+	}
 }
 
 func (m *tuiModel) handleServerEvent(evt server.Event) {
@@ -849,6 +978,8 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 	}
 	switch evt.Type {
 	case "session.step.started":
+		m.streamStart = time.Now()
+		m.streamChars = 0
 		ag, _ := evt.Data["agent"].(string)
 		modStr := m.modelRef
 		if mm, ok := evt.Data["model"].(map[string]any); ok {
@@ -864,12 +995,39 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 			Model:     modStr,
 			Timestamp: time.Now(),
 		})
+	case "session.reasoning.delta":
+		delta, _ := evt.Data["delta"].(string)
+		if idx := m.lastAssistantIdx(); idx >= 0 {
+			m.entries[idx].Reasoning += delta
+		} else {
+			m.entries = append(m.entries, chatEntry{Role: "assistant", Agent: m.agentName, Model: m.modelRef, Reasoning: delta, Timestamp: time.Now()})
+		}
+		if tps, ok := evt.Data["tps"].(float64); ok && tps > 0 {
+			m.liveTPS = tps
+		}
+	case "session.text.delta":
+		delta, _ := evt.Data["delta"].(string)
+		if idx := m.lastAssistantIdx(); idx >= 0 {
+			m.entries[idx].Text += delta
+		} else {
+			m.entries = append(m.entries, chatEntry{Role: "assistant", Agent: m.agentName, Model: m.modelRef, Text: delta, Timestamp: time.Now()})
+		}
+		m.streamChars += len(delta)
+		if tps, ok := evt.Data["tps"].(float64); ok && tps > 0 {
+			m.liveTPS = tps
+		}
 	case "session.reasoning.ended":
+		if streamed, _ := evt.Data["streamed"].(bool); streamed {
+			break
+		}
 		txt, _ := evt.Data["text"].(string)
 		if idx := m.lastAssistantIdx(); idx >= 0 {
 			m.entries[idx].Reasoning += txt
 		}
 	case "session.text.ended":
+		if streamed, _ := evt.Data["streamed"].(bool); streamed {
+			break
+		}
 		txt, _ := evt.Data["text"].(string)
 		if idx := m.lastAssistantIdx(); idx >= 0 {
 			m.entries[idx].Text += txt
@@ -882,6 +1040,9 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 			m.entries[idx].Tools = append(m.entries[idx].Tools, chatTool{
 				ID: id, Name: name, Status: "running", Input: string(inpB),
 			})
+		}
+		if m.sound {
+			playSoundCue("tool")
 		}
 	case "session.tool.success":
 		id, _ := evt.Data["id"].(string)
@@ -896,6 +1057,69 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 			}
 		}
 		m.updateTool(id, "error", errMsg)
+	case "todo.updated":
+		if arr, ok := evt.Data["todos"].([]any); ok {
+			var todos []map[string]any
+			for _, it := range arr {
+				if mp, ok := it.(map[string]any); ok {
+					todos = append(todos, mp)
+				}
+			}
+			m.activeTodos = todos
+		}
+	case "permission.requested":
+		id, _ := evt.Data["id"].(string)
+		action, _ := evt.Data["action"].(string)
+		resource, _ := evt.Data["resource"].(string)
+		reason, _ := evt.Data["reason"].(string)
+		if m.opts.Auto && id != "" {
+			go func() {
+				resp, err := m.opts.Endpoint.PostJSON("/api/permission/reply", map[string]any{"id": id, "decision": "once"})
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			break
+		}
+		m.permPrompt = &permPromptState{ID: id, SessionID: sid, Action: action, Resource: resource, Reason: reason}
+		m.overlayIndex = 0
+		m.overlay = overlayPermission
+		if m.sound {
+			playSoundCue("permission")
+		}
+	case "question.requested":
+		if rawQs, ok := evt.Data["questions"].([]any); ok && len(rawQs) > 0 {
+			m.questionItems = nil
+			for _, rq := range rawQs {
+				qm, ok := rq.(map[string]any)
+				if !ok {
+					continue
+				}
+				qi := questionItem{}
+				qi.Header, _ = qm["header"].(string)
+				qi.Question, _ = qm["question"].(string)
+				if opts, ok := qm["options"].([]any); ok {
+					for _, o := range opts {
+						switch ov := o.(type) {
+						case string:
+							qi.Options = append(qi.Options, ov)
+						case map[string]any:
+							if lbl, ok := ov["label"].(string); ok {
+								qi.Options = append(qi.Options, lbl)
+							}
+						}
+					}
+				}
+				m.questionItems = append(m.questionItems, qi)
+			}
+			if len(m.questionItems) > 0 {
+				m.overlayIndex = 0
+				m.overlay = overlayQuestion
+				if m.sound {
+					playSoundCue("question")
+				}
+			}
+		}
 	case "session.step.ended":
 		if toks, ok := evt.Data["tokens"].(map[string]any); ok {
 			if in, ok := toks["input"].(float64); ok {
@@ -905,8 +1129,14 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 				m.tokensOut += int64(out)
 			}
 		}
+		if tps, ok := evt.Data["tps"].(float64); ok && tps > 0 {
+			m.liveTPS = tps
+		}
 	case "session.execution.succeeded":
 		m.busy = false
+		if m.sound {
+			playSoundCue("ready")
+		}
 	case "session.execution.failed":
 		m.busy = false
 		errMsg := "execution failed"
@@ -916,6 +1146,9 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 			}
 		}
 		m.entries = append(m.entries, chatEntry{Role: "error", Text: errMsg, Timestamp: time.Now()})
+		if m.sound {
+			playSoundCue("error")
+		}
 	}
 }
 
@@ -1076,7 +1309,22 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 	case "timeline":
 		m.openOverlay(overlayTimeline)
 	case "find":
+		if strings.EqualFold(argStr, "clear") {
+			m.findQuery = ""
+			*cmds = append(*cmds, m.setToast("Cleared search highlight"))
+			return false
+		}
 		m.openOverlay(overlayFind)
+		if argStr != "" {
+			m.filterInput.SetValue(argStr)
+			m.filterInput.CursorEnd()
+		}
+	case "diff":
+		*cmds = append(*cmds, m.fetchDiffCmd())
+	case "tools":
+		m.expandTools = !m.expandTools
+		m.saveCLISetting("expandTools", m.expandTools)
+		*cmds = append(*cmds, m.setToast(fmt.Sprintf("Tool output expanded: %v", m.expandTools)))
 	case "status":
 		m.infoModal = m.buildStatusModal()
 		m.overlay = overlayInfo
@@ -1105,6 +1353,10 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		}
 		*cmds = append(*cmds, m.setToast("No assistant response to copy"))
 	case "undo":
+		if m.sessionID != "" && m.opts.Endpoint.URL != "" {
+			*cmds = append(*cmds, m.revertTurnCmd())
+			return false
+		}
 		if len(m.entries) > 0 {
 			last := m.entries[len(m.entries)-1]
 			m.reverted = append(m.reverted, last)
@@ -1112,6 +1364,10 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 			*cmds = append(*cmds, m.setToast("Reverted last turn (/redo to restore)"))
 		}
 	case "redo":
+		if m.sessionID != "" && m.opts.Endpoint.URL != "" {
+			*cmds = append(*cmds, m.unrevertTurnCmd())
+			return false
+		}
 		if len(m.reverted) > 0 {
 			last := m.reverted[len(m.reverted)-1]
 			m.reverted = m.reverted[:len(m.reverted)-1]
@@ -1307,6 +1563,12 @@ func (m *tuiModel) overlayItems() []overlayItem {
 	case overlaySettings:
 		all := []overlayItem{
 			{Label: "Theme", Hint: m.themeName, Value: "theme"},
+			{Label: "Animations", Hint: fmt.Sprintf("%v", m.animations), Value: "animations"},
+			{Label: "Spinner style", Hint: m.spinnerStyle, Value: "spinner"},
+			{Label: "Sound effects", Hint: fmt.Sprintf("%v", m.sound), Value: "sound"},
+			{Label: "Live TPS", Hint: fmt.Sprintf("%v", m.showTPS), Value: "tps"},
+			{Label: "Markdown render", Hint: fmt.Sprintf("%v", m.renderMarkdown), Value: "markdown"},
+			{Label: "Expand tools", Hint: fmt.Sprintf("%v", m.expandTools), Value: "expandTools"},
 			{Label: "Sidebar", Hint: fmt.Sprintf("%v", m.sidebar), Value: "sidebar"},
 			{Label: "Thinking display", Hint: fmt.Sprintf("%v", m.thinking), Value: "thinking"},
 			{Label: "Auto-approve permissions", Hint: fmt.Sprintf("%v", m.opts.Auto), Value: "auto"},
@@ -1434,6 +1696,18 @@ func (m *tuiModel) overlayItems() []overlayItem {
 				items = append(items, overlayItem{Label: fmt.Sprintf("[%s] %s", e.Role, truncateStr(snip, 42)), Value: fmt.Sprintf("%d", i)})
 			}
 		}
+	case overlayPermission:
+		items = []overlayItem{
+			{Label: "Allow once", Hint: "this call", Value: "once"},
+			{Label: "Always allow", Hint: "save rule", Value: "always"},
+			{Label: "Deny", Hint: "block call", Value: "deny"},
+		}
+	case overlayQuestion:
+		if len(m.questionItems) > 0 {
+			for _, opt := range m.questionItems[0].Options {
+				items = append(items, overlayItem{Label: opt, Value: opt})
+			}
+		}
 	}
 	return items
 }
@@ -1447,9 +1721,40 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		}
 		return nil
 	}
+	if m.overlay == overlayDiff {
+		lines := strings.Split(strings.TrimRight(m.diffText, "\n"), "\n")
+		maxShow := maxInt(6, m.height-10)
+		maxScroll := maxInt(0, len(lines)-maxShow)
+		switch msg.String() {
+		case "esc", "q", "enter", "ctrl+c":
+			m.overlay = overlayNone
+			m.input.Focus()
+		case "up", "k":
+			if m.diffScroll > 0 {
+				m.diffScroll--
+			}
+		case "down", "j":
+			if m.diffScroll < maxScroll {
+				m.diffScroll++
+			}
+		case "pgup", "ctrl+u":
+			m.diffScroll = maxInt(0, m.diffScroll-maxShow)
+		case "pgdown":
+			m.diffScroll = minInt(maxScroll, m.diffScroll+maxShow)
+		}
+		return nil
+	}
 	items := m.overlayItems()
 	switch msg.String() {
 	case "esc", "ctrl+c":
+		if m.overlay == overlayPermission && m.permPrompt != nil {
+			reqID := m.permPrompt.ID
+			m.permPrompt = nil
+			*cmds = append(*cmds, m.replyPermissionCmd(reqID, "deny"))
+		}
+		if m.overlay == overlayQuestion {
+			m.questionItems = nil
+		}
 		if m.overlay == overlayThemes && m.prevTheme != "" {
 			m.applyTheme(m.prevTheme)
 		}
@@ -1598,6 +1903,46 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			case "theme":
 				m.openOverlay(overlayThemes)
 				return textinput.Blink
+			case "animations":
+				m.animations = !m.animations
+				m.saveCLISetting("animations", m.animations)
+				m.openOverlay(overlaySettings)
+				if m.animations {
+					*cmds = append(*cmds, m.animTickCmd())
+				}
+			case "spinner":
+				names := SpinnerNames()
+				cur := 0
+				for i, n := range names {
+					if n == m.spinnerStyle {
+						cur = i
+						break
+					}
+				}
+				m.spinnerStyle = names[(cur+1)%len(names)]
+				m.saveCLISetting("spinner", m.spinnerStyle)
+				m.openOverlay(overlaySettings)
+			case "sound":
+				m.sound = !m.sound
+				m.saveCLISetting("sound", m.sound)
+				if m.sound {
+					playSoundCue("ready")
+				}
+				m.openOverlay(overlaySettings)
+			case "tps":
+				m.showTPS = !m.showTPS
+				m.saveCLISetting("tps", m.showTPS)
+				m.openOverlay(overlaySettings)
+			case "markdown":
+				m.renderMarkdown = !m.renderMarkdown
+				m.saveCLISetting("markdown", m.renderMarkdown)
+				m.refreshViewport()
+				m.openOverlay(overlaySettings)
+			case "expandTools":
+				m.expandTools = !m.expandTools
+				m.saveCLISetting("expandTools", m.expandTools)
+				m.refreshViewport()
+				m.openOverlay(overlaySettings)
 			case "sidebar":
 				m.sidebar = !m.sidebar
 				m.saveCLISetting("sidebar", m.sidebar)
@@ -1692,8 +2037,37 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.dir = sel.Value
 				*cmds = append(*cmds, m.setToast("Switched worktree: "+filepath.Base(sel.Value)), m.bootstrapCmd())
 			}
-		case overlayTimeline, overlayFind:
-			m.viewport.GotoTop()
+		case overlayTimeline:
+			idx := 0
+			_, _ = fmt.Sscanf(sel.Value, "%d", &idx)
+			m.refreshViewport()
+			if idx >= 0 && idx < len(m.entryLineOffsets) {
+				m.viewport.SetYOffset(m.entryLineOffsets[idx])
+			}
+			return tea.Batch(*cmds...)
+		case overlayFind:
+			m.findQuery = strings.TrimSpace(m.filterInput.Value())
+			idx := 0
+			_, _ = fmt.Sscanf(sel.Value, "%d", &idx)
+			m.refreshViewport()
+			if idx >= 0 && idx < len(m.entryLineOffsets) {
+				m.viewport.SetYOffset(m.entryLineOffsets[idx])
+			}
+			if m.findQuery != "" {
+				*cmds = append(*cmds, m.setToast("Highlighting: "+m.findQuery+" (/find clear)"))
+			}
+			return tea.Batch(*cmds...)
+		case overlayPermission:
+			if m.permPrompt != nil {
+				reqID := m.permPrompt.ID
+				m.permPrompt = nil
+				*cmds = append(*cmds, m.replyPermissionCmd(reqID, sel.Value))
+			}
+		case overlayQuestion:
+			m.questionItems = nil
+			m.input.SetValue(sel.Value)
+			m.input.CursorEnd()
+			*cmds = append(*cmds, m.setToast("Selected: "+truncateStr(sel.Value, 24)))
 		}
 		m.refreshViewport()
 		return tea.Batch(*cmds...)
@@ -1702,6 +2076,53 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 	m.filterInput, cmd = m.filterInput.Update(msg)
 	m.overlayIndex = 0
 	return cmd
+}
+
+func (m *tuiModel) trackTab(ses db.SessionInfo) {
+	if ses.ID == "" {
+		return
+	}
+	for i := range m.openTabs {
+		if m.openTabs[i].ID == ses.ID {
+			if ses.Title != "" {
+				m.openTabs[i].Title = ses.Title
+			}
+			return
+		}
+	}
+	if len(m.openTabs) >= 9 {
+		m.openTabs = m.openTabs[1:]
+	}
+	m.openTabs = append(m.openTabs, ses)
+}
+
+func (m *tuiModel) tabBarHeight() int {
+	if len(m.openTabs) >= 2 {
+		return 1
+	}
+	return 0
+}
+
+func (m *tuiModel) renderTabBar(w int) string {
+	var parts []string
+	for i, s := range m.openTabs {
+		lbl := s.Title
+		if lbl == "" {
+			if len(s.ID) > 10 {
+				lbl = s.ID[len(s.ID)-6:]
+			} else {
+				lbl = s.ID
+			}
+		}
+		lbl = fmt.Sprintf(" %d:%s ", i+1, truncateStr(lbl, 14))
+		if s.ID == m.sessionID {
+			parts = append(parts, lipgloss.NewStyle().Background(m.pal.Primary).Foreground(m.pal.Bg).Bold(true).Render(lbl))
+		} else {
+			parts = append(parts, lipgloss.NewStyle().Background(m.pal.BgElement).Foreground(m.pal.TextMuted).Render(lbl))
+		}
+	}
+	line := strings.Join(parts, " ")
+	return lipgloss.NewStyle().Background(m.pal.BgPanel).Width(w).Render(line)
 }
 
 func (m *tuiModel) mainPaneWidth() int {
@@ -1754,7 +2175,7 @@ func (m *tuiModel) resizeLayout() {
 	m.filterInput.Width = maxInt(16, modalW-10)
 
 	const footerH = 1
-	vpH := m.height - m.promptBoxHeight() - footerH
+	vpH := m.height - m.tabBarHeight() - m.promptBoxHeight() - footerH
 	if vpH < 4 {
 		vpH = 4
 	}
@@ -1771,13 +2192,18 @@ func (m *tuiModel) refreshViewport() {
 	if !m.ready {
 		return
 	}
+	wasAtBottom := m.viewport.AtBottom()
+	prevY := m.viewport.YOffset
 	mainW := m.mainPaneWidth()
 	if len(m.entries) == 0 {
+		m.entryLineOffsets = nil
 		m.viewport.SetContent(m.renderHomeScreen(mainW))
 		return
 	}
 
 	var blocks []string
+	m.entryLineOffsets = make([]int, len(m.entries))
+	curLine := 0
 	contentW := mainW - 4
 	if contentW < 20 {
 		contentW = 20
@@ -1795,11 +2221,14 @@ func (m *tuiModel) refreshViewport() {
 		Padding(0, 1).
 		Width(contentW)
 
-	for _, e := range m.entries {
+	for i, e := range m.entries {
+		m.entryLineOffsets[i] = curLine
+		var block string
 		switch e.Role {
 		case "user":
 			hdr := lipgloss.NewStyle().Foreground(m.agentColor()).Bold(true).Render("You")
-			blocks = append(blocks, userBox.Render(hdr+"\n"+e.Text))
+			body := highlightQuery(e.Text, m.findQuery, m.pal)
+			block = userBox.Render(hdr + "\n" + body)
 		case "assistant":
 			ag := e.Agent
 			if ag == "" {
@@ -1817,16 +2246,42 @@ func (m *tuiModel) refreshViewport() {
 				parts = append(parts, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Italic(true).Width(contentW).Render("Thinking: "+strings.TrimSpace(e.Reasoning)))
 			}
 			for _, t := range e.Tools {
-				icon := lipgloss.NewStyle().Foreground(m.pal.Warning).Render("◐")
+				if t.Name == "todowrite" && t.Status == "completed" {
+					var parsed struct {
+						Todos []map[string]any `json:"todos"`
+					}
+					if json.Unmarshal([]byte(t.Input), &parsed) == nil && len(parsed.Todos) > 0 {
+						parts = append(parts, renderTodoCard(parsed.Todos, contentW, m.pal))
+						continue
+					}
+				}
+				icon := renderBlockSpinner("braille", m.animFrame, m.pal, m.animations)
 				if t.Status == "completed" {
 					icon = lipgloss.NewStyle().Foreground(m.pal.Success).Render("✓")
 				} else if t.Status == "error" {
 					icon = lipgloss.NewStyle().Foreground(m.pal.Error).Render("✗")
 				}
-				cardText := fmt.Sprintf("%s %s %s", icon, lipgloss.NewStyle().Bold(true).Foreground(m.pal.Secondary).Render(t.Name), lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(t.Input, contentW-16)))
+				toolTitle := lipgloss.NewStyle().Bold(true).Foreground(m.pal.Secondary).Render(t.Name)
+				if t.Status == "running" {
+					toolTitle = renderShimmerText(t.Name, m.animFrame, m.pal.Secondary, lipgloss.Color("#ffffff"), m.animations)
+				}
+				cardText := fmt.Sprintf("%s %s %s", icon, toolTitle, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(t.Input, contentW-16)))
 				if t.Output != "" {
-					preview := strings.ReplaceAll(strings.TrimSpace(t.Output), "\n", " ")
-					cardText += "\n  " + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(preview, contentW-6))
+					if m.expandTools {
+						outStr := strings.TrimRight(t.Output, "\n")
+						if (t.Name == "patch" || t.Name == "edit") && (strings.Contains(outStr, "@@") || strings.Contains(outStr, "+++") || strings.Contains(outStr, "---")) {
+							cardText += "\n" + renderUnifiedDiff(outStr, contentW-6, m.pal)
+						} else {
+							outLines := strings.Split(outStr, "\n")
+							if len(outLines) > 40 {
+								outLines = append(outLines[:40], fmt.Sprintf("... (%d more lines)", len(outLines)-40))
+							}
+							cardText += "\n" + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(strings.Join(outLines, "\n"))
+						}
+					} else {
+						preview := strings.ReplaceAll(strings.TrimSpace(t.Output), "\n", " ")
+						cardText += "\n  " + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(preview, contentW-6))
+					}
 				}
 				card := lipgloss.NewStyle().
 					Border(lipgloss.RoundedBorder()).
@@ -1838,11 +2293,15 @@ func (m *tuiModel) refreshViewport() {
 				parts = append(parts, card)
 			}
 			if strings.TrimSpace(e.Text) != "" {
-				parts = append(parts, lipgloss.NewStyle().Foreground(m.pal.Text).Width(contentW).Render(strings.TrimSpace(e.Text)))
+				if m.renderMarkdown {
+					parts = append(parts, renderMarkdown(strings.TrimSpace(e.Text), contentW, m.pal, m.findQuery))
+				} else {
+					parts = append(parts, lipgloss.NewStyle().Foreground(m.pal.Text).Width(contentW).Render(highlightQuery(strings.TrimSpace(e.Text), m.findQuery, m.pal)))
+				}
 			}
-			blocks = append(blocks, strings.Join(parts, "\n"))
+			block = strings.Join(parts, "\n")
 		case "system":
-			blocks = append(blocks, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Padding(0, 1).Render(e.Text))
+			block = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Padding(0, 1).Render(highlightQuery(e.Text, m.findQuery, m.pal))
 		case "error":
 			errBox := lipgloss.NewStyle().
 				BorderStyle(lipgloss.ThickBorder()).
@@ -1855,20 +2314,31 @@ func (m *tuiModel) refreshViewport() {
 				Foreground(m.pal.Error).
 				Padding(0, 1).
 				Width(contentW)
-			blocks = append(blocks, errBox.Render("Error: "+e.Text))
+			block = errBox.Render("Error: " + e.Text)
 		}
+		blocks = append(blocks, block)
+		curLine += strings.Count(block, "\n") + 2 // +1 line +1 blank separator between blocks
 	}
 
 	if m.busy {
-		blocks = append(blocks, lipgloss.NewStyle().Foreground(m.pal.Primary).Render(m.spin.View()+" Thinking..."))
+		sp := renderBlockSpinner(m.spinnerStyle, m.animFrame, m.pal, m.animations)
+		think := renderShimmerText("Thinking…", m.animFrame, m.pal.Primary, lipgloss.Color("#ffffff"), m.animations)
+		if m.showTPS && m.liveTPS > 0 {
+			think += "  " + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(fmt.Sprintf("%.1f tok/s", m.liveTPS))
+		}
+		blocks = append(blocks, sp+" "+think)
 	}
 
 	m.viewport.SetContent(strings.Join(blocks, "\n\n"))
-	m.viewport.GotoBottom()
+	if wasAtBottom || prevY == 0 {
+		m.viewport.GotoBottom()
+	} else {
+		m.viewport.SetYOffset(prevY)
+	}
 }
 
 func (m *tuiModel) renderHomeScreen(width int) string {
-	logo := renderLogo(m.pal, m.opts.Mini || width < 46)
+	logo := renderAnimatedLogo(m.pal, m.opts.Mini || width < 46, m.animFrame, m.animations)
 
 	brandPill := lipgloss.NewStyle().
 		Bold(true).
@@ -1953,30 +2423,23 @@ func (m *tuiModel) View() string {
 	promptBox := m.renderPromptBox(mainW)
 
 	footerText := "Tab agent  ! shell  / commands  @ mention  Ctrl+M model  Ctrl+S session  Ctrl+T theme"
+	var footer string
 	if m.toastText != "" {
-		footer := lipgloss.NewStyle().
-			Background(m.pal.Primary).
-			Foreground(m.pal.Bg).
-			Bold(true).
-			Padding(0, 1).
-			Render("✓ " + truncateStr(m.toastText, totalW-4))
-		screen := lipgloss.JoinVertical(lipgloss.Left, body, promptBox, footer)
-		if m.overlay != overlayNone {
-			modal := m.renderOverlay()
-			return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal,
-				lipgloss.WithWhitespaceChars(" "),
-				lipgloss.WithWhitespaceForeground(m.pal.Bg),
-			)
-		}
-		return screen
+		rem := 1.0 - time.Since(m.toastStart).Seconds()/3.0
+		footer = renderToastProgress(m.toastText, rem, totalW+2, m.pal)
+	} else {
+		footerLeft := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
+			truncateStr(footerText, totalW),
+		)
+		footer = lipgloss.NewStyle().Padding(0, 1).Render(footerLeft)
 	}
 
-	footerLeft := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(
-		truncateStr(footerText, totalW),
-	)
-	footer := lipgloss.NewStyle().Padding(0, 1).Render(footerLeft)
-
-	screen := lipgloss.JoinVertical(lipgloss.Left, body, promptBox, footer)
+	var screen string
+	if len(m.openTabs) >= 2 {
+		screen = lipgloss.JoinVertical(lipgloss.Left, m.renderTabBar(totalW+2), body, promptBox, footer)
+	} else {
+		screen = lipgloss.JoinVertical(lipgloss.Left, body, promptBox, footer)
+	}
 
 	if m.overlay != overlayNone {
 		modal := m.renderOverlay()
@@ -2022,6 +2485,66 @@ func (m *tuiModel) renderSidebar(w, h int) string {
 func (m *tuiModel) renderOverlay() string {
 	if m.overlay == overlayInfo {
 		return renderInfoModal(m.infoModal.Title, m.infoModal.Body, m.infoModal.Footer, m.width, m.pal)
+	}
+	if m.overlay == overlayDiff {
+		modalW := minInt(96, maxInt(36, m.width-4))
+		maxShow := maxInt(6, m.height-10)
+		colored := renderUnifiedDiff(m.diffText, modalW-6, m.pal)
+		lines := strings.Split(colored, "\n")
+		start := m.diffScroll
+		if start >= len(lines) {
+			start = maxInt(0, len(lines)-1)
+		}
+		end := minInt(len(lines), start+maxShow)
+		body := strings.Join(lines[start:end], "\n")
+		hdr := fmt.Sprintf("Git Diff (%d–%d of %d)", start+1, end, len(lines))
+		return renderInfoModal(hdr, body, "↑↓/PgUp/PgDn scroll  •  Esc / Enter close", modalW+4, m.pal)
+	}
+	if m.overlay == overlayPermission && m.permPrompt != nil {
+		modalW := minInt(66, maxInt(34, m.width-4))
+		rowW := modalW - 6
+		body := fmt.Sprintf("Action:   %s\nResource: %s", m.permPrompt.Action, m.permPrompt.Resource)
+		if m.permPrompt.Reason != "" {
+			body += "\nReason:   " + m.permPrompt.Reason
+		}
+		items := m.overlayItems()
+		var rows []string
+		for i, it := range items {
+			lbl := it.Label + "  " + it.Hint
+			if i == m.overlayIndex {
+				rows = append(rows, lipgloss.NewStyle().Background(m.pal.Primary).Foreground(m.pal.Bg).Bold(true).Width(rowW).Padding(0, 1).Render(lbl))
+			} else {
+				rows = append(rows, lipgloss.NewStyle().Foreground(m.pal.Text).Width(rowW).Padding(0, 1).Render(lbl))
+			}
+		}
+		inner := lipgloss.NewStyle().Foreground(m.pal.Warning).Bold(true).Render("Permission Required") + "\n\n" +
+			lipgloss.NewStyle().Foreground(m.pal.Text).Render(body) + "\n\n" +
+			strings.Join(rows, "\n") + "\n\n" +
+			lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("↑↓ choose  •  Enter confirm  •  Esc deny")
+		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(m.pal.Warning).Background(m.pal.BgPanel).Padding(1, 2).Width(modalW).Render(inner)
+	}
+	if m.overlay == overlayQuestion && len(m.questionItems) > 0 {
+		modalW := minInt(66, maxInt(34, m.width-4))
+		rowW := modalW - 6
+		q := m.questionItems[0]
+		title := "Question"
+		if q.Header != "" {
+			title = q.Header
+		}
+		items := m.overlayItems()
+		var rows []string
+		for i, it := range items {
+			if i == m.overlayIndex {
+				rows = append(rows, lipgloss.NewStyle().Background(m.pal.Primary).Foreground(m.pal.Bg).Bold(true).Width(rowW).Padding(0, 1).Render(it.Label))
+			} else {
+				rows = append(rows, lipgloss.NewStyle().Foreground(m.pal.Text).Width(rowW).Padding(0, 1).Render(it.Label))
+			}
+		}
+		inner := lipgloss.NewStyle().Foreground(m.pal.Secondary).Bold(true).Render(title) + "\n\n" +
+			lipgloss.NewStyle().Foreground(m.pal.Text).Render(q.Question) + "\n\n" +
+			strings.Join(rows, "\n") + "\n\n" +
+			lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("↑↓ choose  •  Enter select  •  Esc close")
+		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(m.pal.Secondary).Background(m.pal.BgPanel).Padding(1, 2).Width(modalW).Render(inner)
 	}
 	title := "Command Palette"
 	switch m.overlay {
@@ -2191,15 +2714,25 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 		pillLabel = "SHELL"
 	}
 
-	bar := lipgloss.NewStyle().Foreground(accent).Render("┃")
+	inputLines := m.input.renderLines(m.pal, accent)
+	totalBorderRows := len(inputLines) + 1
+	if m.height >= 28 {
+		totalBorderRows++
+	}
+	barIdx := 0
+	nextBar := func() string {
+		b := renderShimmerBorderLine(barIdx, totalBorderRows, m.animFrame, accent, mixColor(m.pal.BgPanel, accent, 0.35), m.busy, m.animations)
+		barIdx++
+		return b
+	}
 	padBg := lipgloss.NewStyle().Background(m.pal.BgElement)
 
 	var rows []string
 	if m.height >= 28 {
-		rows = append(rows, bar+padBg.Render(strings.Repeat(" ", innerW)))
+		rows = append(rows, nextBar()+padBg.Render(strings.Repeat(" ", innerW)))
 	}
-	for _, ln := range m.input.renderLines(m.pal, accent) {
-		rows = append(rows, bar+padBg.Render("  ")+ln+padBg.Render(" "))
+	for _, ln := range inputLines {
+		rows = append(rows, nextBar()+padBg.Render("  ")+ln+padBg.Render(" "))
 	}
 
 	// Build metadata row (Agent badge + Model + Provider + tags + optional right dir:branch) entirely on BgElement.
@@ -2228,6 +2761,10 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 		metaLeft += padBg.Render("  ") +
 			lipgloss.NewStyle().Foreground(m.pal.Warning).Background(m.pal.BgElement).Render("• auto")
 	}
+	if m.showTPS && m.liveTPS > 0 && innerW >= 58 {
+		metaLeft += padBg.Render("  ") +
+			lipgloss.NewStyle().Foreground(m.pal.Success).Background(m.pal.BgElement).Render(fmt.Sprintf("%.1f t/s", m.liveTPS))
+	}
 
 	metaRight := ""
 	if innerW >= 62 {
@@ -2244,7 +2781,7 @@ func (m *tuiModel) renderPromptBox(mainW int) string {
 	if gap < 0 {
 		gap = 0
 	}
-	metaRow := bar + padBg.Render("  ") + metaLeft + padBg.Render(strings.Repeat(" ", gap)) + metaRight + padBg.Render(" ")
+	metaRow := nextBar() + padBg.Render("  ") + metaLeft + padBg.Render(strings.Repeat(" ", gap)) + metaRight + padBg.Render(" ")
 	rows = append(rows, metaRow)
 
 	// Subtle lower half-block lip matching Border(["left"]) + bottom shadow edge.

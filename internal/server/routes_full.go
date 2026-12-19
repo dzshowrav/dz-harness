@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dzshowrav/dz-harness/internal/assets"
@@ -31,7 +32,23 @@ type shellProc struct {
 	Done    bool   `json:"done"`
 }
 
-var shellRegistry = map[string]*shellProc{}
+type ptySession struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Command   string `json:"command"`
+	Dir       string `json:"directory"`
+	Status    string `json:"status"` // "running", "exited"
+	Output    string `json:"output"`
+	ExitCode  int    `json:"exitCode"`
+	CreatedAt int64  `json:"timeCreated"`
+}
+
+var (
+	shellMu       sync.Mutex
+	shellRegistry = map[string]*shellProc{}
+	ptyMu         sync.Mutex
+	ptyRegistry   = map[string]*ptySession{}
+)
 
 func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	serveLogo := func(w http.ResponseWriter, r *http.Request) {
@@ -304,10 +321,12 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/shell", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
+			shellMu.Lock()
 			out := make([]*shellProc, 0, len(shellRegistry))
 			for _, sp := range shellRegistry {
 				out = append(out, sp)
 			}
+			shellMu.Unlock()
 			writeJSON(w, http.StatusOK, out)
 		case http.MethodPost:
 			var body struct {
@@ -316,13 +335,17 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			dir := requestDirectory(r)
 			id := db.NewID("shl")
-			out, err := exec.Command("sh", "-c", body.Command).CombinedOutput()
+			cmd := exec.Command("sh", "-c", body.Command)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
 			exitCode := 0
 			if err != nil {
 				exitCode = 1
 			}
 			sp := &shellProc{ID: id, Command: body.Command, Dir: dir, Output: string(out), Exit: exitCode, Done: true}
+			shellMu.Lock()
 			shellRegistry[id] = sp
+			shellMu.Unlock()
 			writeJSON(w, http.StatusOK, sp)
 		}
 	})
@@ -330,7 +353,10 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		rest := strings.TrimPrefix(r.URL.Path, "/api/shell/")
 		if strings.HasSuffix(rest, "/output") {
 			id := strings.TrimSuffix(rest, "/output")
-			if sp, ok := shellRegistry[id]; ok {
+			shellMu.Lock()
+			sp, ok := shellRegistry[id]
+			shellMu.Unlock()
+			if ok {
 				writeJSON(w, http.StatusOK, map[string]any{"output": sp.Output, "exitCode": sp.Exit})
 				return
 			}
@@ -338,20 +364,116 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 			return
 		}
 		if r.Method == http.MethodDelete {
+			shellMu.Lock()
 			delete(shellRegistry, rest)
+			shellMu.Unlock()
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
 		}
-		if sp, ok := shellRegistry[rest]; ok {
+		shellMu.Lock()
+		sp, ok := shellRegistry[rest]
+		shellMu.Unlock()
+		if ok {
 			writeJSON(w, http.StatusOK, sp)
 			return
 		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 	})
 
-	// Permissions
+	// Permissions (live interactive request/reply queue + saved SQLite rules)
 	mux.HandleFunc("/api/permission/request", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		switch r.Method {
+		case http.MethodGet:
+			s.permMu.Lock()
+			out := make([]*pendingPermission, 0, len(s.pendingPerms))
+			for _, p := range s.pendingPerms {
+				out = append(out, p)
+			}
+			s.permMu.Unlock()
+			writeJSON(w, http.StatusOK, out)
+		case http.MethodPost:
+			var body struct {
+				SessionID string         `json:"sessionID"`
+				Action    string         `json:"action"`
+				Resource  string         `json:"resource"`
+				Reason    string         `json:"reason"`
+				Metadata  map[string]any `json:"metadata"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			dir := requestDirectory(r)
+			pid, _, _, _ := s.Opts.Store.ResolveProjectID(dir)
+			req := &pendingPermission{
+				ID:        db.NewID("prq"),
+				SessionID: body.SessionID,
+				ProjectID: pid,
+				Action:    body.Action,
+				Resource:  body.Resource,
+				Reason:    body.Reason,
+				Metadata:  body.Metadata,
+				Created:   time.Now().UnixMilli(),
+				replyCh:   make(chan string, 1),
+			}
+			s.permMu.Lock()
+			s.pendingPerms[req.ID] = req
+			s.permMu.Unlock()
+			s.publish(Event{
+				Type:     "permission.requested",
+				Location: &db.LocationRef{Directory: dir},
+				Data: map[string]any{
+					"id":        req.ID,
+					"sessionID": req.SessionID,
+					"action":    req.Action,
+					"resource":  req.Resource,
+					"reason":    req.Reason,
+				},
+			})
+			writeJSON(w, http.StatusOK, req)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/permission/reply", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+			return
+		}
+		var body struct {
+			ID       string `json:"id"`
+			Decision string `json:"decision"` // "once", "always", "deny"
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		s.permMu.Lock()
+		req, ok := s.pendingPerms[body.ID]
+		if ok {
+			delete(s.pendingPerms, body.ID)
+		}
+		s.permMu.Unlock()
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Permission request not found"})
+			return
+		}
+		dec := strings.ToLower(strings.TrimSpace(body.Decision))
+		if dec == "" {
+			dec = "deny"
+		}
+		if dec == "always" {
+			_, _ = s.Opts.Store.SavePermissionRule(req.ProjectID, req.Action, req.Resource)
+		}
+		select {
+		case req.replyCh <- dec:
+		default:
+		}
+		s.publish(Event{
+			Type: "permission.replied",
+			Data: map[string]any{"id": req.ID, "sessionID": req.SessionID, "decision": dec},
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": req.ID, "decision": dec})
 	})
 	mux.HandleFunc("/api/permission/saved", func(w http.ResponseWriter, r *http.Request) {
 		list, _ := s.Opts.Store.ListSavedPermissions(r.URL.Query().Get("project"))
@@ -593,13 +715,172 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, map[string]any{"limits": []any{}})
 	})
 	mux.HandleFunc("/api/pty", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		switch r.Method {
+		case http.MethodGet:
+			ptyMu.Lock()
+			out := make([]*ptySession, 0, len(ptyRegistry))
+			for _, ps := range ptyRegistry {
+				out = append(out, ps)
+			}
+			ptyMu.Unlock()
+			writeJSON(w, http.StatusOK, out)
+		case http.MethodPost:
+			var body struct {
+				Title   string   `json:"title"`
+				Command string   `json:"command"`
+				Args    []string `json:"args"`
+				Cwd     string   `json:"cwd"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			dir := body.Cwd
+			if dir == "" {
+				dir = requestDirectory(r)
+			}
+			cmdStr := body.Command
+			if cmdStr == "" {
+				cmdStr = "sh"
+			}
+			title := body.Title
+			if title == "" {
+				title = filepath.Base(cmdStr)
+			}
+			ps := &ptySession{
+				ID:        db.NewID("pty"),
+				Title:     title,
+				Command:   cmdStr,
+				Dir:       dir,
+				Status:    "exited",
+				CreatedAt: time.Now().UnixMilli(),
+			}
+			if body.Command != "" {
+				var cmd *exec.Cmd
+				if len(body.Args) > 0 {
+					cmd = exec.Command(body.Command, body.Args...)
+				} else {
+					cmd = exec.Command("sh", "-c", body.Command)
+				}
+				cmd.Dir = dir
+				out, err := cmd.CombinedOutput()
+				ps.Output = string(out)
+				if err != nil {
+					ps.ExitCode = 1
+				}
+			} else {
+				ps.Status = "running"
+			}
+			ptyMu.Lock()
+			ptyRegistry[ps.ID] = ps
+			ptyMu.Unlock()
+			writeJSON(w, http.StatusOK, ps)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/pty/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/pty/")
+		switch r.Method {
+		case http.MethodGet:
+			ptyMu.Lock()
+			ps, ok := ptyRegistry[id]
+			ptyMu.Unlock()
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "PTY not found"})
+				return
+			}
+			writeJSON(w, http.StatusOK, ps)
+		case http.MethodPost:
+			var body struct {
+				Input string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ptyMu.Lock()
+			ps, ok := ptyRegistry[id]
+			ptyMu.Unlock()
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "PTY not found"})
+				return
+			}
+			if strings.TrimSpace(body.Input) != "" {
+				cmd := exec.Command("sh", "-c", body.Input)
+				cmd.Dir = ps.Dir
+				out, err := cmd.CombinedOutput()
+				ptyMu.Lock()
+				ps.Output += string(out)
+				if err != nil {
+					ps.ExitCode = 1
+				} else {
+					ps.ExitCode = 0
+				}
+				ptyMu.Unlock()
+			}
+			writeJSON(w, http.StatusOK, ps)
+		case http.MethodDelete:
+			ptyMu.Lock()
+			delete(ptyRegistry, id)
+			ptyMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
 	})
 	mux.HandleFunc("/api/experimental/artifacts", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		dir := requestDirectory(r)
+		switch r.Method {
+		case http.MethodGet:
+			pid := r.URL.Query().Get("projectID")
+			sid := r.URL.Query().Get("sessionID")
+			list, err := s.Opts.Store.ListArtifacts(pid, sid)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPost:
+			var body db.ArtifactRecord
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if body.Directory == "" {
+				body.Directory = dir
+			}
+			if body.ProjectID == "" {
+				body.ProjectID, _, _, _ = s.Opts.Store.ResolveProjectID(body.Directory)
+			}
+			if body.Title == "" {
+				body.Title = "Artifact"
+			}
+			if body.Entry == "" {
+				body.Entry = "index.html"
+			}
+			if body.URL == "" {
+				body.URL = s.URL + "/api/experimental/artifacts"
+			}
+			rec, err := s.Opts.Store.CreateArtifact(body)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, rec)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/experimental/artifacts/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/experimental/artifacts/")
+		if rest == "providers" {
+			writeJSON(w, http.StatusOK, []string{"local"})
+			return
+		}
+		if r.Method == http.MethodDelete {
+			_ = s.Opts.Store.DeleteArtifact(rest)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": rest})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Artifact not found"})
 	})
 	mux.HandleFunc("/api/experimental/artifacts/providers", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, []any{})
+		writeJSON(w, http.StatusOK, []string{"local"})
 	})
 	mux.HandleFunc("/api/experimental/push", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})

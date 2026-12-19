@@ -97,6 +97,8 @@ var builtinSlashCommands = []slashCmd{
 	{Name: "compact", Title: "Compact session", Description: "Summarize & compact session context", Category: "Session"},
 	{Name: "undo", Title: "Undo previous message", Description: "Revert the last user/assistant turn", Category: "Session"},
 	{Name: "redo", Title: "Redo", Description: "Restore the reverted turn", Category: "Session"},
+	{Name: "diff", Title: "View git diff", Description: "Show colorized workspace git diff", Category: "Session"},
+	{Name: "tools", Title: "Toggle tool output", Description: "Expand or collapse tool card details", Category: "Session", Keybind: "Ctrl+O"},
 	{Name: "timeline", Title: "Jump to message", Description: "Jump to any turn in this session", Category: "Session"},
 	{Name: "find", Title: "Find in session", Description: "Search messages in current transcript", Category: "Session"},
 	{Name: "copy", Title: "Copy response", Description: "Copy last assistant response to clipboard", Category: "Session"},

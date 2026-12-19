@@ -187,4 +187,84 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("custom provider delete failed: %d", resp.StatusCode)
 	}
+
+	// 6. Session revert/unrevert, session todo, artifacts SQLite, PTY, permission request/reply
+	_ = store.AppendMessage(db.SessionMessage{SessionID: ses.ID, Type: "user", Text: "turn1"})
+	_ = store.AppendMessage(db.SessionMessage{SessionID: ses.ID, Type: "assistant", Text: "reply1"})
+	_ = store.AppendMessage(db.SessionMessage{SessionID: ses.ID, Type: "user", Text: "turn2"})
+	_ = store.AppendMessage(db.SessionMessage{SessionID: ses.ID, Type: "assistant", Text: "reply2"})
+	resp, raw = doReq(http.MethodPost, "/api/session/"+ses.ID+"/revert", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "turn2") || strings.Contains(string(raw), `"messages":[{"id":"","sessionID"`) {
+		t.Fatalf("session revert failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodDelete, "/api/session/"+ses.ID+"/revert", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "reply2") {
+		t.Fatalf("session unrevert failed: %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doReq(http.MethodPut, "/api/session/"+ses.ID+"/todo", map[string]any{
+		"todos": []map[string]any{{"id": "1", "content": "Ship animations", "status": "completed"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("session todo PUT failed: %d", resp.StatusCode)
+	}
+	resp, raw = doReq(http.MethodGet, "/api/session/"+ses.ID+"/todo", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Ship animations") {
+		t.Fatalf("session todo GET failed: %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doReq(http.MethodPost, "/api/experimental/artifacts?directory="+url.QueryEscape(work), map[string]any{
+		"title": "Demo Artifact", "entry": "index.html", "sessionID": ses.ID,
+	})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Demo Artifact") {
+		t.Fatalf("artifact create failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var art db.ArtifactRecord
+	_ = json.Unmarshal(raw, &art)
+	resp, raw = doReq(http.MethodGet, "/api/experimental/artifacts?sessionID="+ses.ID, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Demo Artifact") {
+		t.Fatalf("artifact list failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, _ = doReq(http.MethodDelete, "/api/experimental/artifacts/"+art.ID, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("artifact delete failed: %d", resp.StatusCode)
+	}
+
+	resp, raw = doReq(http.MethodPost, "/api/pty?directory="+url.QueryEscape(work), map[string]any{
+		"title": "echo-test", "command": "echo dz-pty-ok",
+	})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "dz-pty-ok") {
+		t.Fatalf("pty exec failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var ps struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &ps)
+	resp, raw = doReq(http.MethodPost, "/api/pty/"+ps.ID, map[string]any{"input": "echo second-line"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "second-line") {
+		t.Fatalf("pty input failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, _ = doReq(http.MethodDelete, "/api/pty/"+ps.ID, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("pty delete failed: %d", resp.StatusCode)
+	}
+
+	resp, raw = doReq(http.MethodPost, "/api/permission/request?directory="+url.QueryEscape(work), map[string]any{
+		"sessionID": ses.ID, "action": "bash", "resource": "echo hi", "reason": "test",
+	})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "prq_") {
+		t.Fatalf("permission request failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var prq struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &prq)
+	resp, raw = doReq(http.MethodPost, "/api/permission/reply", map[string]any{"id": prq.ID, "decision": "always"})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"decision":"always"`) {
+		t.Fatalf("permission reply failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodGet, "/api/permission/saved", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "echo hi") {
+		t.Fatalf("saved permission missing after always reply: %d %s", resp.StatusCode, string(raw))
+	}
 }

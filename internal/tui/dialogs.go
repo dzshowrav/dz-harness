@@ -19,6 +19,11 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/version"
 )
 
+type diffLoadedMsg struct {
+	Diff string
+	Err  string
+}
+
 type toastClearMsg struct {
 	ID int
 }
@@ -52,9 +57,83 @@ func (m *tuiModel) setToast(msg string) tea.Cmd {
 	m.toastSeq++
 	seq := m.toastSeq
 	m.toastText = msg
+	m.toastStart = time.Now()
 	return tea.Tick(3*time.Second, func(time.Time) tea.Msg {
 		return toastClearMsg{ID: seq}
 	})
+}
+
+func (m *tuiModel) fetchDiffCmd() tea.Cmd {
+	sid := m.sessionID
+	dir := m.dir
+	return func() tea.Msg {
+		if sid != "" {
+			if resp, err := m.opts.Endpoint.Do(http.MethodGet, "/api/session/"+url.PathEscape(sid)+"/diff", nil, nil); err == nil {
+				defer resp.Body.Close()
+				var out struct {
+					Diff string `json:"diff"`
+				}
+				if json.NewDecoder(resp.Body).Decode(&out) == nil {
+					return diffLoadedMsg{Diff: out.Diff}
+				}
+			}
+		}
+		out, err := exec.Command("git", "-C", dir, "diff").Output()
+		if err != nil {
+			return diffLoadedMsg{Err: err.Error()}
+		}
+		return diffLoadedMsg{Diff: string(out)}
+	}
+}
+
+func (m *tuiModel) revertTurnCmd() tea.Cmd {
+	sid := m.sessionID
+	return func() tea.Msg {
+		if sid == "" {
+			return actionResultMsg{Err: "No active session"}
+		}
+		resp, err := m.opts.Endpoint.Do(http.MethodPost, "/api/session/"+url.PathEscape(sid)+"/revert", nil, nil)
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return actionResultMsg{Err: fmt.Sprintf("Undo failed: HTTP %d", resp.StatusCode)}
+		}
+		return actionResultMsg{Toast: "Reverted last turn (/redo to restore)", Reload: true}
+	}
+}
+
+func (m *tuiModel) unrevertTurnCmd() tea.Cmd {
+	sid := m.sessionID
+	return func() tea.Msg {
+		if sid == "" {
+			return actionResultMsg{Err: "No active session"}
+		}
+		resp, err := m.opts.Endpoint.Do(http.MethodDelete, "/api/session/"+url.PathEscape(sid)+"/revert", nil, nil)
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return actionResultMsg{Err: fmt.Sprintf("Redo failed: HTTP %d", resp.StatusCode)}
+		}
+		return actionResultMsg{Toast: "Restored reverted turn", Reload: true}
+	}
+}
+
+func (m *tuiModel) replyPermissionCmd(reqID, decision string) tea.Cmd {
+	return func() tea.Msg {
+		resp, err := m.opts.Endpoint.PostJSON("/api/permission/reply", map[string]any{
+			"id":       reqID,
+			"decision": decision,
+		})
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		return actionResultMsg{Toast: "Permission: " + decision}
+	}
 }
 
 func (m *tuiModel) loadExtrasCmd() tea.Cmd {
@@ -370,17 +449,20 @@ func buildHelpModalBody() string {
 		"  Ctrl+S        Switch session",
 		"  Ctrl+T        Switch theme (34 built-in)",
 		"  Ctrl+B        Toggle sidebar",
+		"  Ctrl+O        Expand/collapse tool output",
+		"  Alt+1..9      Switch open session tab",
 		"  ! (empty)     Toggle inline shell mode",
 		"  /             Open slash command autocomplete",
 		"  @             Mention files, agents, or skills",
 		"  Ctrl+C        Interrupt generation / Quit",
 		"",
-		"All Slash Commands (30):",
+		"All Slash Commands (32):",
 		"  /new  /sessions  /models  /agents  /themes  /settings",
 		"  /connect  /mcps  /skills  /worktrees  /cd  /rename",
-		"  /fork  /compact  /undo  /redo  /timeline  /find",
-		"  /copy  /export  /variants  /sidebar  /usage  /status",
-		"  /debug  /reload  /pair  /clear  /help  /exit",
+		"  /fork  /compact  /undo  /redo  /diff  /tools",
+		"  /timeline  /find  /copy  /export  /variants  /sidebar",
+		"  /usage  /status  /debug  /reload  /pair  /clear",
+		"  /help  /exit",
 	}, "\n")
 }
 

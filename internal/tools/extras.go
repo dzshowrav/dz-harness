@@ -24,6 +24,25 @@ var (
 	todoStore = map[string][]map[string]any{}
 )
 
+// GetTodos returns a copy of stored todos for a workspace/session key.
+func GetTodos(key string) []map[string]any {
+	todoMu.Lock()
+	defer todoMu.Unlock()
+	src := todoStore[key]
+	out := make([]map[string]any, len(src))
+	copy(out, src)
+	return out
+}
+
+// SetTodos replaces stored todos for a workspace/session key.
+func SetTodos(key string, items []map[string]any) {
+	todoMu.Lock()
+	defer todoMu.Unlock()
+	cp := make([]map[string]any, len(items))
+	copy(cp, items)
+	todoStore[key] = cp
+}
+
 func extraSpecs() []provider.ToolSpec {
 	return []provider.ToolSpec{
 		{
