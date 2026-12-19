@@ -284,3 +284,96 @@ func TestAnthropicMultiSystemCacheAndRetry(t *testing.T) {
 		t.Fatalf("expected 3 merged messages (strict alternation), got %d: %s", len(msgs), string(raw))
 	}
 }
+
+func TestGeminiToolSchemaSanitization(t *testing.T) {
+	var seen map[string]any
+	gem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &seen)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}`))
+	}))
+	defer gem.Close()
+
+	tools := []ToolSpec{
+		{
+			Name:        "sequentialthinking",
+			Description: "think",
+			Parameters: map[string]any{
+				"type":                 "object",
+				"$schema":              "https://json-schema.org/draft/2020-12/schema",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"nextThoughtNeeded": map[string]any{
+						"type":        []string{"boolean", "string"},
+						"description": "Whether needed",
+					},
+					"note": map[string]any{
+						"type": []any{"string", "null"},
+					},
+					"tags": map[string]any{
+						"type": "array",
+					},
+					"unionField": map[string]any{
+						"anyOf": []any{
+							map[string]any{"type": "null"},
+							map[string]any{"type": "integer", "minimum": 1},
+						},
+					},
+				},
+				"required": []string{"nextThoughtNeeded", "nonexistentKey"},
+			},
+		},
+		{
+			Name:        "memory_stats",
+			Description: "empty params tool",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+	}
+
+	c := NewClient()
+	res, err := c.Complete(context.Background(), "google", "gemini-2.5-flash", map[string]any{
+		"provider": map[string]any{"google": map[string]any{"api": gem.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "hi"}}, tools, nil)
+	if err != nil || res.Text != "ok" {
+		t.Fatalf("expected gemini completion ok, got res=%+v err=%v", res, err)
+	}
+
+	tArr, _ := seen["tools"].([]any)
+	decls, _ := tArr[0].(map[string]any)["functionDeclarations"].([]any)
+	seqDecl := decls[0].(map[string]any)
+	seqParams := seqDecl["parameters"].(map[string]any)
+	if _, bad := seqParams["$schema"]; bad {
+		t.Fatalf("expected $schema stripped")
+	}
+	if _, bad := seqParams["additionalProperties"]; bad {
+		t.Fatalf("expected additionalProperties stripped")
+	}
+	props := seqParams["properties"].(map[string]any)
+	if props["nextThoughtNeeded"].(map[string]any)["type"] != "boolean" {
+		t.Fatalf("expected array type reduced to scalar boolean, got %#v", props["nextThoughtNeeded"])
+	}
+	noteProp := props["note"].(map[string]any)
+	if noteProp["type"] != "string" || noteProp["nullable"] != true {
+		t.Fatalf("expected nullable string property, got %#v", noteProp)
+	}
+	if _, hasItems := props["tags"].(map[string]any)["items"]; !hasItems {
+		t.Fatalf("expected array property without items to get default items")
+	}
+	uProp := props["unionField"].(map[string]any)
+	if uProp["type"] != "integer" || uProp["nullable"] != true {
+		t.Fatalf("expected anyOf resolved to nullable integer, got %#v", uProp)
+	}
+	req := seqParams["required"].([]any)
+	if len(req) != 1 || req[0] != "nextThoughtNeeded" {
+		t.Fatalf("expected unknown required field pruned, got %#v", req)
+	}
+
+	emptyDecl := decls[1].(map[string]any)
+	if _, hasParams := emptyDecl["parameters"]; hasParams {
+		t.Fatalf("expected zero-property object tool to omit parameters for Gemini, got %#v", emptyDecl)
+	}
+}

@@ -773,11 +773,20 @@ func (c *Client) completeGemini(
 	if len(tools) > 0 {
 		decls := make([]map[string]any, 0, len(tools))
 		for _, t := range tools {
-			decls = append(decls, map[string]any{
+			decl := map[string]any{
 				"name":        t.Name,
 				"description": t.Description,
-				"parameters":  t.Parameters,
-			})
+			}
+			if params := sanitizeGeminiSchema(t.Parameters); len(params) > 0 {
+				if typ, _ := params["type"].(string); typ == "object" {
+					if props, _ := params["properties"].(map[string]any); len(props) > 0 {
+						decl["parameters"] = params
+					}
+				} else {
+					decl["parameters"] = params
+				}
+			}
+			decls = append(decls, decl)
 		}
 		payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 	}
@@ -856,6 +865,164 @@ func (c *Client) completeGemini(
 	}
 	splitter.Flush()
 	return res, nil
+}
+
+// sanitizeGeminiSchema converts generic JSON Schema 2020-12 / MCP schemas into Google Gemini's strict Schema subset.
+func sanitizeGeminiSchema(raw any) map[string]any {
+	src, ok := raw.(map[string]any)
+	if !ok || len(src) == 0 {
+		return nil
+	}
+	out := map[string]any{}
+	nullable := false
+	if nb, ok := src["nullable"].(bool); ok && nb {
+		nullable = true
+	}
+
+	// Resolve scalar type (or first non-null entry from array type / anyOf / oneOf).
+	var typeVal string
+	switch tv := src["type"].(type) {
+	case string:
+		typeVal = strings.ToLower(strings.TrimSpace(tv))
+	case []string:
+		for _, item := range tv {
+			s := strings.ToLower(strings.TrimSpace(item))
+			if s == "null" {
+				nullable = true
+			} else if typeVal == "" && s != "" {
+				typeVal = s
+			}
+		}
+	case []any:
+		for _, item := range tv {
+			s := strings.ToLower(strings.TrimSpace(fmt.Sprint(item)))
+			if s == "null" {
+				nullable = true
+			} else if typeVal == "" && s != "" {
+				typeVal = s
+			}
+		}
+	}
+
+	var unionFallback map[string]any
+	if typeVal == "" {
+		for _, uk := range []string{"anyOf", "oneOf"} {
+			if arr, ok := src[uk].([]any); ok {
+				for _, cand := range arr {
+					cm, ok := cand.(map[string]any)
+					if !ok {
+						continue
+					}
+					if fmt.Sprint(cm["type"]) == "null" {
+						nullable = true
+						continue
+					}
+					if unionFallback == nil {
+						unionFallback = cm
+					}
+				}
+			}
+		}
+		if unionFallback != nil {
+			san := sanitizeGeminiSchema(unionFallback)
+			for k, v := range san {
+				out[k] = v
+			}
+			if _, ok := out["type"].(string); ok {
+				typeVal = fmt.Sprint(out["type"])
+			}
+		}
+	}
+
+	if typeVal == "null" {
+		typeVal = "string"
+		nullable = true
+	}
+	if typeVal != "" {
+		out["type"] = typeVal
+	}
+	if nullable {
+		out["nullable"] = true
+	}
+
+	for _, copyKey := range []string{"format", "description", "minimum", "maximum", "minItems", "maxItems"} {
+		if v, exists := src[copyKey]; exists && v != nil {
+			if copyKey == "description" && fmt.Sprint(v) == "" {
+				continue
+			}
+			out[copyKey] = v
+		}
+	}
+
+	if enumRaw, exists := src["enum"]; exists {
+		var enums []string
+		switch ev := enumRaw.(type) {
+		case []string:
+			enums = append(enums, ev...)
+		case []any:
+			for _, it := range ev {
+				if it != nil {
+					enums = append(enums, fmt.Sprint(it))
+				}
+			}
+		}
+		if len(enums) > 0 {
+			out["enum"] = enums
+			if _, hasT := out["type"]; !hasT {
+				out["type"] = "string"
+			}
+		}
+	}
+
+	if propsRaw, ok := src["properties"].(map[string]any); ok {
+		cleanProps := map[string]any{}
+		for pk, pv := range propsRaw {
+			if sanProp := sanitizeGeminiSchema(pv); len(sanProp) > 0 {
+				cleanProps[pk] = sanProp
+			}
+		}
+		if len(cleanProps) > 0 {
+			out["properties"] = cleanProps
+			if _, hasT := out["type"]; !hasT {
+				out["type"] = "object"
+			}
+		}
+	}
+
+	if itemsRaw, exists := src["items"]; exists {
+		if sanItems := sanitizeGeminiSchema(itemsRaw); len(sanItems) > 0 {
+			out["items"] = sanItems
+		}
+	}
+	if out["type"] == "array" {
+		if _, hasItems := out["items"]; !hasItems {
+			out["items"] = map[string]any{"type": "string"}
+		}
+	}
+
+	if cleanProps, ok := out["properties"].(map[string]any); ok && len(cleanProps) > 0 {
+		var req []string
+		switch rv := src["required"].(type) {
+		case []string:
+			for _, rk := range rv {
+				if _, exists := cleanProps[rk]; exists {
+					req = append(req, rk)
+				}
+			}
+		case []any:
+			for _, rk := range rv {
+				s := fmt.Sprint(rk)
+				if _, exists := cleanProps[s]; exists {
+					req = append(req, s)
+				}
+			}
+		}
+		if len(req) > 0 {
+			out["required"] = req
+		}
+	}
+
+	return out
 }
 
 // thinkSplitter separates inline <think>...</think> and <thought>...</thought> blocks
