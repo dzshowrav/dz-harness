@@ -525,10 +525,10 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 		t.Fatalf("DELETE /api/memory failed: %d %s", resp.StatusCode, string(raw))
 	}
 
-	// Built-in permanent sequential-thinking appears in /api/mcp and /api/thinking works
+	// Built-in permanent sequential-thinking & filesystem appear in /api/mcp
 	resp, raw = doReq(http.MethodGet, "/api/mcp?directory="+url.QueryEscape(work), nil)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"sequential-thinking"`) {
-		t.Fatalf("expected built-in sequential-thinking in /api/mcp; got %d %s", resp.StatusCode, string(raw))
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"sequential-thinking"`) || !strings.Contains(string(raw), `"filesystem"`) {
+		t.Fatalf("expected built-in sequential-thinking and filesystem in /api/mcp; got %d %s", resp.StatusCode, string(raw))
 	}
 	resp, raw = doReq(http.MethodGet, "/api/thinking?sessionID=ses_demo", nil)
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"history"`) {

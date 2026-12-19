@@ -363,6 +363,15 @@ func BuildRootSpec() *CommandSpec {
 						},
 						Handler: handleMCPServeThinking,
 					},
+					{
+						Name:          "serve-filesystem",
+						Description:   "Run the built-in permanent symlink-sandboxed filesystem MCP server over stdio",
+						HasStandalone: true,
+						Flags: []FlagSpec{
+							{Name: "dir", Kind: FlagString, Repeatable: true, Description: "Allowed root directory (repeatable; defaults to current working directory)"},
+						},
+						Handler: handleMCPServeFilesystem,
+					},
 				},
 			},
 			{

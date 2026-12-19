@@ -147,7 +147,7 @@ func TestHelpAndVersionParity(t *testing.T) {
 				return
 			}
 			if name == "mcp --help" {
-				for _, want := range []string{"list", "add", "auth", "logout", "serve-memory", "serve-thinking"} {
+				for _, want := range []string{"list", "add", "auth", "logout", "serve-memory", "serve-thinking", "serve-filesystem"} {
 					if !strings.Contains(dzOut, want) {
 						t.Fatalf("expected %q in mcp --help; got:\n%s", want, dzOut)
 					}

@@ -21,6 +21,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/acp"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
+	"github.com/dzshowrav/dz-harness/internal/fs"
 	"github.com/dzshowrav/dz-harness/internal/mcp"
 	"github.com/dzshowrav/dz-harness/internal/memory"
 	"github.com/dzshowrav/dz-harness/internal/paths"
@@ -1358,6 +1359,21 @@ func handleAuthImport(ctx *ParsedContext) int {
 		fmt.Fprintln(os.Stderr, msg)
 		return 0
 	})
+}
+
+func handleMCPServeFilesystem(ctx *ParsedContext) int {
+	dirs := ctx.FlagStrings("dir")
+	if len(dirs) == 0 {
+		if wd, err := os.Getwd(); err == nil {
+			dirs = []string{wd}
+		}
+	}
+	sb := fs.NewSandbox(dirs...)
+	if err := fs.ServeMCPStdio(context.Background(), sb, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }
 
 func handleMCPServeMemory(ctx *ParsedContext) int {

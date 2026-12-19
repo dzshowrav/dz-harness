@@ -23,6 +23,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/agent"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
+	"github.com/dzshowrav/dz-harness/internal/fs"
 	"github.com/dzshowrav/dz-harness/internal/lsp"
 	"github.com/dzshowrav/dz-harness/internal/mcp"
 	"github.com/dzshowrav/dz-harness/internal/memory"
@@ -626,6 +627,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			},
 			{
 				Name:   "sequential-thinking",
+				Type:   "builtin",
+				Status: mcp.ServerStatus{Status: "connected"},
+			},
+			{
+				Name:   "filesystem",
 				Type:   "builtin",
 				Status: mcp.ServerStatus{Status: "connected"},
 			},
@@ -1720,6 +1726,8 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 
 	toolSpecs := append(tools.Specs(), memory.Specs()...)
 	toolSpecs = append(toolSpecs, thinking.Spec())
+	toolSpecs = append(toolSpecs, fs.LLMExtraSpecs()...)
+	fsSandbox := fs.NewSandbox(ses.Location.Directory)
 	customTools := map[string]plugin.CustomToolSpec{}
 	for _, ct := range plugin.DiscoverCustomTools(ctx, s.Opts.Global.Config, ses.Location.Directory) {
 		customTools[ct.Name] = ct
@@ -1896,7 +1904,9 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 			var out string
 			var meta map[string]any
 			var toolErr error
-			needsPerm := !autoApprove && (tc.Name == "shell" || tc.Name == "write" || tc.Name == "edit" || tc.Name == "patch")
+			needsPerm := !autoApprove && (tc.Name == "shell" || tc.Name == "write" || tc.Name == "edit" || tc.Name == "patch" ||
+				tc.Name == "multiedit" || tc.Name == "append_file" || tc.Name == "move_file" || tc.Name == "copy_file" ||
+				tc.Name == "write_file" || tc.Name == "edit_file")
 			if needsPerm {
 				resLabel, _ := json.Marshal(tc.Input)
 				if !s.requestToolPermission(ctx, ses, tc.Name, string(resLabel)) {
@@ -1914,6 +1924,8 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 					t0 := time.Now()
 					if tc.Name == "sequentialthinking" {
 						out, meta, toolErr = s.seqThink.Process(ses.ID, tc.Input)
+					} else if fs.IsFilesystemTool(tc.Name) {
+						out, meta, toolErr = fs.Execute(fsSandbox, tc.Name, tc.Input)
 					} else if memory.IsMemoryTool(tc.Name) {
 						out, meta, toolErr = memory.Execute(s.Opts.Store, ses.ProjectID, tc.Name, tc.Input)
 					} else if ct, isCustom := customTools[tc.Name]; isCustom {
