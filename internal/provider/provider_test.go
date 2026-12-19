@@ -438,7 +438,7 @@ func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
 			_ = json.Unmarshal(b, &gemReq1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"step 1 \",\"thought\":true}]}}]}\n\n"))
-			_, _ = w.Write([]byte("data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"step 2\",\"thought\":true},{\"text\":\"final answer\"}]},\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"step 2\",\"thought\":true},{\"text\":\"final answer\"}]}}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":12}}\n\n"))
 			return
 		}
 		if gemCalls == 2 {
@@ -465,8 +465,8 @@ func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
 	}, []Message{{Role: "user", Content: "hi"}}, nil, func(kind, delta string) {
 		streamedKinds = append(streamedKinds, kind+":"+delta)
 	})
-	if err != nil || resG.Reasoning != "step 1 step 2" || resG.Text != "final answer" || len(streamedKinds) != 3 {
-		t.Fatalf("expected live Gemini SSE thoughts & text, got res=%+v kinds=%v err=%v", resG, streamedKinds, err)
+	if err != nil || resG.Reasoning != "step 1 step 2" || resG.Text != "final answer" || resG.OutputTokens != 17 || len(streamedKinds) != 3 {
+		t.Fatalf("expected live Gemini SSE thoughts, text & thoughtsTokenCount summed (17), got res=%+v kinds=%v err=%v", resG, streamedKinds, err)
 	}
 	if tc := gemReq1["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any); tc["includeThoughts"] != true {
 		t.Fatalf("expected includeThoughts=true for default gemini-4-hydrogen, got %#v", gemReq1)
@@ -486,6 +486,25 @@ func TestUniversalThinkingAcrossModelsAndFallbacks(t *testing.T) {
 	}
 	if tc3 := gemReq3["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any); tc3["includeThoughts"] != true || tc3["thinkingBudget"] != nil {
 		t.Fatalf("expected stage-1 retry to preserve includeThoughts=true without thinkingBudget, got %#v", gemReq3)
+	}
+
+	// 1b. Gemini 2.5 default level uses dynamic thinkingBudget=-1 + includeThoughts=true
+	var gem25Body map[string]any
+	gem25 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &gem25Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}`))
+	}))
+	defer gem25.Close()
+	if _, err := c.Complete(context.Background(), "google", "gemini-2.5-flash-lite", map[string]any{
+		"thinking": true,
+		"provider": map[string]any{"google": map[string]any{"api": gem25.URL, "wire": "gemini", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{{Role: "user", Content: "hi"}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tc25 := gem25Body["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any); tc25["thinkingBudget"] != float64(-1) || tc25["includeThoughts"] != true {
+		t.Fatalf("expected dynamic thinkingBudget=-1 + includeThoughts=true for gemini-2.5-flash-lite, got %#v", gem25Body)
 	}
 
 	// 2. OpenAI-compatible: <thinking> tag + delta.thinking + 400 include_reasoning fallback

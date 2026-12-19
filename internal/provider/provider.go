@@ -814,6 +814,12 @@ func (c *Client) completeAnthropic(
 	return res, nil
 }
 
+func omitsGeminiCallIDs(modelID string) bool {
+	ml := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(ml, "gemini-1.") || strings.Contains(ml, "gemini-2.") ||
+		strings.Contains(ml, "gemini-1-") || strings.Contains(ml, "gemini-2-")
+}
+
 func (c *Client) completeGemini(
 	ctx context.Context,
 	baseURL, apiKey, modelID, variant string,
@@ -822,6 +828,7 @@ func (c *Client) completeGemini(
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
 ) (CompletionResult, error) {
+	omitIDs := omitsGeminiCallIDs(modelID)
 	contents := []map[string]any{}
 	var sysParts []map[string]any
 	for _, m := range messages {
@@ -834,11 +841,15 @@ func (c *Client) completeGemini(
 			if fnName == "" {
 				fnName = m.ToolCallID
 			}
+			fr := map[string]any{
+				"name":     fnName,
+				"response": map[string]any{"result": m.Content},
+			}
+			if !omitIDs && m.ToolCallID != "" {
+				fr["id"] = m.ToolCallID
+			}
 			part := map[string]any{
-				"functionResponse": map[string]any{
-					"name":     fnName,
-					"response": map[string]any{"result": m.Content},
-				},
+				"functionResponse": fr,
 			}
 			// Merge consecutive functionResponse parts into one user turn (strict Gemini alternation).
 			if len(contents) > 0 && contents[len(contents)-1]["role"] == "user" {
@@ -877,8 +888,12 @@ func (c *Client) completeGemini(
 			if args == nil {
 				args = map[string]any{}
 			}
+			fc := map[string]any{"name": tc.Name, "args": args}
+			if !omitIDs && tc.ID != "" {
+				fc["id"] = tc.ID
+			}
 			part := map[string]any{
-				"functionCall": map[string]any{"name": tc.Name, "args": args},
+				"functionCall": fc,
 			}
 			sig := tc.ThoughtSignature
 			if sig == "" && (idx == 0 || m.ToolCalls[0].ThoughtSignature == "") {
@@ -922,6 +937,7 @@ func (c *Client) completeGemini(
 		}}
 	} else if thinkingEnabled && isGeminiThinkingModel(modelID) {
 		payload["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{
+			"thinkingBudget":  -1,
 			"includeThoughts": true,
 		}}
 	}
@@ -1010,6 +1026,7 @@ func (c *Client) completeGemini(
 					Thought          bool   `json:"thought"`
 					ThoughtSignature string `json:"thoughtSignature"`
 					FunctionCall     *struct {
+						ID   string         `json:"id"`
 						Name string         `json:"name"`
 						Args map[string]any `json:"args"`
 					} `json:"functionCall"`
@@ -1019,6 +1036,7 @@ func (c *Client) completeGemini(
 		UsageMetadata struct {
 			PromptTokenCount     int64 `json:"promptTokenCount"`
 			CandidatesTokenCount int64 `json:"candidatesTokenCount"`
+			ThoughtsTokenCount   int64 `json:"thoughtsTokenCount"`
 		} `json:"usageMetadata"`
 	}
 
@@ -1041,8 +1059,8 @@ func (c *Client) completeGemini(
 		if parsed.UsageMetadata.PromptTokenCount > 0 {
 			res.InputTokens = parsed.UsageMetadata.PromptTokenCount
 		}
-		if parsed.UsageMetadata.CandidatesTokenCount > 0 {
-			res.OutputTokens = parsed.UsageMetadata.CandidatesTokenCount
+		if parsed.UsageMetadata.CandidatesTokenCount > 0 || parsed.UsageMetadata.ThoughtsTokenCount > 0 {
+			res.OutputTokens = parsed.UsageMetadata.CandidatesTokenCount + parsed.UsageMetadata.ThoughtsTokenCount
 		}
 		if len(parsed.Candidates) == 0 {
 			return
@@ -1059,8 +1077,12 @@ func (c *Client) completeGemini(
 				}
 			}
 			if p.FunctionCall != nil {
+				callID := p.FunctionCall.ID
+				if callID == "" {
+					callID = fmt.Sprintf("call_%d", len(res.ToolCalls))
+				}
 				res.ToolCalls = append(res.ToolCalls, ToolCall{
-					ID:               fmt.Sprintf("call_%d", len(res.ToolCalls)),
+					ID:               callID,
 					Name:             p.FunctionCall.Name,
 					Input:            p.FunctionCall.Args,
 					ThoughtSignature: p.ThoughtSignature,
