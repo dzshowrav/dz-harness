@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/models"
+	"github.com/dzshowrav/dz-harness/internal/server"
 )
 
 func TestTUIRenderHomeChatAndOverlays(t *testing.T) {
@@ -206,7 +208,7 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		spin:        spinner.New(),
 		commands:    []commandItem{{Name: "deploy", Description: "Deploy app"}},
 	}
-	wantTotal := len(builtinSlashCommands) + 1 // 41 built-in + 1 custom
+	wantTotal := len(builtinSlashCommands) + 1 // 42 built-in + 1 custom
 
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 44})
 	home := m.View()
@@ -214,14 +216,14 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		t.Fatalf("expected clean home screen without Quick Shortcuts card; got:\n%s", home)
 	}
 
-	// Tall terminal keeps the floating popup compact (8 rows) while keeping all 42 commands scrollable
+	// Tall terminal keeps the floating popup compact (8 rows) while keeping all 43 commands scrollable
 	m.input.SetValue("/")
 	m.syncAutocomplete()
 	if len(m.acItems) != wantTotal {
 		t.Fatalf("expected %d slash commands, got %d", wantTotal, len(m.acItems))
 	}
 	tallView := m.View()
-	if !strings.Contains(tallView, "Slash Commands (1–8 of 42) ▼") || !strings.Contains(tallView, "1/42") {
+	if !strings.Contains(tallView, "Slash Commands (1–8 of 43) ▼") || !strings.Contains(tallView, "1/43") {
 		t.Fatalf("expected compact 8-row slash popup header & counter on tall screen; got:\n%s", tallView)
 	}
 	// Sidebar remains intact when slash popup opens on wide terminal
@@ -232,15 +234,15 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 	// Short terminal scrolls cleanly and reaches the last command (/deploy)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	shortView := m.View()
-	if !strings.Contains(shortView, "of 42) ▼") || !strings.Contains(shortView, "1/42") {
-		t.Fatalf("expected scroll indicator 'of 42) ▼' on 80x24 screen; got:\n%s", shortView)
+	if !strings.Contains(shortView, "of 43) ▼") || !strings.Contains(shortView, "1/43") {
+		t.Fatalf("expected scroll indicator 'of 43) ▼' on 80x24 screen; got:\n%s", shortView)
 	}
 	for i := 0; i < 6; i++ {
 		m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
 	}
 	endView := m.View()
-	if !strings.Contains(endView, "42/42") || !strings.Contains(endView, "▲") || !strings.Contains(endView, "/deploy") || !strings.Contains(endView, "/exit") {
-		t.Fatalf("expected PgDown to reach last commands (/exit, /deploy, 42/42, ▲); got:\n%s", endView)
+	if !strings.Contains(endView, "43/43") || !strings.Contains(endView, "▲") || !strings.Contains(endView, "/deploy") || !strings.Contains(endView, "/exit") {
+		t.Fatalf("expected PgDown to reach last commands (/exit, /deploy, 43/43, ▲); got:\n%s", endView)
 	}
 
 	// Typing filters and resets selection index
@@ -249,13 +251,13 @@ func TestSlashCommandMenuShowsAllCommands(t *testing.T) {
 		t.Fatalf("expected acIndex reset to 0 after typing filter char, got %d", m.acIndex)
 	}
 
-	// Ctrl+P Command Palette also includes all 42 commands with counter
+	// Ctrl+P Command Palette also includes all 43 commands with counter
 	m.input.SetValue("")
 	m.syncAutocomplete()
 	m.openOverlay(overlayCommands)
 	palView := m.View()
-	if !strings.Contains(palView, "of 42)") || !strings.Contains(palView, "1/42") {
-		t.Fatalf("expected command palette to show all 42 commands counter; got:\n%s", palView)
+	if !strings.Contains(palView, "of 43)") || !strings.Contains(palView, "1/43") {
+		t.Fatalf("expected command palette to show all 43 commands counter; got:\n%s", palView)
 	}
 }
 
@@ -333,5 +335,109 @@ func TestPromptEditorAndBoxLayout(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
 	if m.input.Value() != "c" {
 		t.Fatalf("expected Ctrl+U to delete to line start, got %q", m.input.Value())
+	}
+}
+
+func TestActivityPhaseTimerAndStepTray(t *testing.T) {
+	m := &tuiModel{
+		ctx:          context.Background(),
+		dir:          "/tmp/demo-repo",
+		pal:          defaultPalette(),
+		themeName:    "opencode",
+		agentName:    "build",
+		modelRef:     "openrouter/test-model",
+		sessionID:    "ses_tray",
+		animations:   false,
+		spinnerStyle: "braille",
+		showTPS:      true,
+		input:        newPromptEditor("Ask anything..."),
+		filterInput:  textinput.New(),
+		spin:         spinner.New(),
+		keybinds:     defaultKeybinds(),
+	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 34})
+
+	// 1. Busy thinking phase without todos renders 1-line pinned activity header with live thought snippet & timer
+	m.busy = true
+	m.phaseTimer.setPhase("thinking")
+	m.handleServerEvent(server.Event{Type: "session.step.started", Data: map[string]any{"sessionID": "ses_tray", "agent": "build"}})
+	m.handleServerEvent(server.Event{Type: "session.reasoning.delta", Data: map[string]any{"sessionID": "ses_tray", "delta": "Design dictates a terminal UI checklist\nEvaluating Termux bounds", "tps": 31.4}})
+	m.refreshViewport()
+	v := stripANSI(m.View())
+	if !strings.Contains(v, "Thinking…") || !strings.Contains(v, "Evaluating Termux bounds") || !strings.Contains(v, "31.4 t/s") {
+		t.Fatalf("expected pinned activity strip with thought snippet and t/s; got:\n%s", v)
+	}
+	if gotH := strings.Count(v, "\n") + 1; gotH != 34 {
+		t.Fatalf("expected exact 34-row layout height with pinned activity header, got %d", gotH)
+	}
+
+	// 2. Switching to tool call resets phase to tool:<name> and adds duration + (Ctrl+O) hint on tool card
+	m.handleServerEvent(server.Event{Type: "session.tool.called", Data: map[string]any{"sessionID": "ses_tray", "id": "tc_1", "name": "bash", "input": map[string]any{"command": "go test ./..."}}})
+	m.refreshViewport()
+	v = stripANSI(m.View())
+	if !strings.Contains(v, "Running bash…") {
+		t.Fatalf("expected tool phase indicator 'Running bash…'; got:\n%s", v)
+	}
+	m.handleServerEvent(server.Event{Type: "session.tool.success", Data: map[string]any{"sessionID": "ses_tray", "id": "tc_1", "content": "ok   all packages"}})
+	m.refreshViewport()
+	v = stripANSI(m.View())
+	if !strings.Contains(v, "(Ctrl+O)") {
+		t.Fatalf("expected subtle (Ctrl+O) hint on completed tool card; got:\n%s", v)
+	}
+
+	// 3. todo.updated with 9 items opens rolling 7-row window on tall screen (↑ earlier / ↓ more)
+	var todos []any
+	for i := 1; i <= 9; i++ {
+		st := "pending"
+		if i <= 3 {
+			st = "completed"
+		} else if i == 4 {
+			st = "in_progress"
+		}
+		todos = append(todos, map[string]any{
+			"content": fmt.Sprintf("Step %d task payload", i),
+			"status":  st,
+		})
+	}
+	m.handleServerEvent(server.Event{Type: "todo.updated", Data: map[string]any{"sessionID": "ses_tray", "todos": todos}})
+	m.refreshViewport()
+	v = stripANSI(m.View())
+	if !strings.Contains(v, "3/9 steps") || !strings.Contains(v, "✓ Step 3") || !strings.Contains(v, "• Step 4") || !strings.Contains(v, "○ Step 5") || !strings.Contains(v, "↓") {
+		t.Fatalf("expected 3/9 rolling checklist window around in_progress item; got:\n%s", v)
+	}
+	if gotH := strings.Count(v, "\n") + 1; gotH != 34 {
+		t.Fatalf("expected exact 34 rows with 7-row stepTray open, got %d", gotH)
+	}
+
+	// 4. Narrow Termux soft-keyboard dimensions (38x20) stay exact 20 rows with compact 2-row tray
+	m.Update(tea.WindowSizeMsg{Width: 38, Height: 20})
+	vPhone := stripANSI(m.View())
+	if gotH := strings.Count(vPhone, "\n") + 1; gotH != 20 {
+		t.Fatalf("expected exact 20 rows on narrow Termux 38x20, got %d\n%s", gotH, vPhone)
+	}
+	if !strings.Contains(vPhone, "3/9 steps") || !strings.Contains(vPhone, "• Step 4") {
+		t.Fatalf("expected active step still visible in compact Termux tray; got:\n%s", vPhone)
+	}
+
+	// 5. Alt+S toggles checklist collapse & restore cleanly
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}, Alt: true})
+	if !m.stepTrayHidden {
+		t.Fatalf("expected Alt+S to collapse step tray")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}, Alt: true})
+	if m.stepTrayHidden {
+		t.Fatalf("expected second Alt+S to expand step tray")
+	}
+
+	// 6. Auto-hide when all steps finish & turn completes
+	var doneTodos []any
+	for i := 1; i <= 4; i++ {
+		doneTodos = append(doneTodos, map[string]any{"content": fmt.Sprintf("Done %d", i), "status": "completed"})
+	}
+	m.handleServerEvent(server.Event{Type: "todo.updated", Data: map[string]any{"sessionID": "ses_tray", "todos": doneTodos}})
+	m.handleServerEvent(server.Event{Type: "session.execution.succeeded", Data: map[string]any{"sessionID": "ses_tray"}})
+	m.refreshViewport()
+	if m.trayHeight(m.mainPaneWidth()) != 0 {
+		t.Fatalf("expected stepTray to auto-hide when all steps finish and execution ends, got height %d", m.trayHeight(m.mainPaneWidth()))
 	}
 }

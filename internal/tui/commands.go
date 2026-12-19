@@ -99,6 +99,7 @@ var builtinSlashCommands = []slashCmd{
 	{Name: "redo", Title: "Redo", Description: "Restore the reverted turn", Category: "Session"},
 	{Name: "diff", Title: "View git diff", Description: "Show unified or split git diff viewer", Category: "Session"},
 	{Name: "tools", Title: "Toggle tool output", Description: "Expand or collapse tool card details", Category: "Session", Keybind: "Ctrl+O"},
+	{Name: "steps", Aliases: []string{"todos", "checklist"}, Title: "Toggle step checklist", Description: "Show/hide pinned live step checklist tray", Category: "Session", Keybind: "Alt+S"},
 	{Name: "attach", Title: "Attach file or image", Description: "Attach local file/image to next prompt", Category: "Prompt", HasArgs: true},
 	{Name: "subagents", Title: "Subagent sessions", Description: "Inspect child/subagent sessions live", Category: "Agent"},
 	{Name: "terminal", Aliases: []string{"pty", "term", "console"}, Title: "Interactive terminal", Description: "Open raw /dev/ptmx interactive shell modal", Category: "System", Keybind: "Alt+X"},

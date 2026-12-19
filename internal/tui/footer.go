@@ -73,6 +73,9 @@ func (m *tuiModel) dynamicFooterTip() string {
 		if m.showTPS && m.liveTPS > 0 {
 			return fmt.Sprintf("%.1f tok/s · Ctrl+C stop · Ctrl+R fold", m.liveTPS)
 		}
+		if len(m.activeTodos) > 0 {
+			return "Ctrl+C stop · Alt+S steps · Ctrl+R fold"
+		}
 		return "Ctrl+C stop · Ctrl+R fold think"
 	case len(m.attachments) > 0:
 		lbl := "file"

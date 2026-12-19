@@ -93,11 +93,13 @@ type questionItem struct {
 }
 
 type chatTool struct {
-	ID     string
-	Name   string
-	Status string // "running", "completed", "error"
-	Input  string
-	Output string
+	ID        string
+	Name      string
+	Status    string // "running", "completed", "error"
+	Input     string
+	Output    string
+	StartedAt time.Time
+	EndedAt   time.Time
 }
 
 type chatEntry struct {
@@ -128,6 +130,7 @@ type loadedDataMsg struct {
 	Models   []models.ModelInfo
 	Agents   []string
 	Sessions []db.SessionInfo
+	Todos    []map[string]any
 	Branch   string
 }
 
@@ -218,6 +221,10 @@ type tuiModel struct {
 	questionAnswers   []string
 	questionCustom    bool
 	activeTodos       []map[string]any
+	stepTrayHidden    bool
+	stepTrayPinned    bool
+	phaseTimer        activityPhaseTimer
+	lastTrayH         int
 	thinkingCollapsed bool
 	variant           string
 	mouseEnabled      bool
@@ -530,6 +537,14 @@ func (m *tuiModel) bootstrapCmd() tea.Cmd {
 				_ = resp.Body.Close()
 				out.Messages = res.Data
 			}
+			if resp, err := m.opts.Endpoint.Do(http.MethodGet, "/api/session/"+url.PathEscape(out.Session.ID)+"/todo", nil, nil); err == nil {
+				var res struct {
+					Todos []map[string]any `json:"todos"`
+				}
+				_ = json.NewDecoder(resp.Body).Decode(&res)
+				_ = resp.Body.Close()
+				out.Todos = res.Todos
+			}
 		}
 		return out
 	}
@@ -654,6 +669,14 @@ func (m *tuiModel) loadSessionCmd(sid string) tea.Cmd {
 			_ = resp.Body.Close()
 			out.Messages = res.Data
 		}
+		if resp, err := m.opts.Endpoint.Do(http.MethodGet, "/api/session/"+url.PathEscape(sid)+"/todo", nil, nil); err == nil {
+			var res struct {
+				Todos []map[string]any `json:"todos"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&res)
+			_ = resp.Body.Close()
+			out.Todos = res.Todos
+		}
 		return out
 	}
 }
@@ -702,6 +725,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		if m.busy {
 			m.animFrame++
+			if m.trayHeight(m.mainPaneWidth()) != m.lastTrayH {
+				m.resizeLayout()
+			}
 			m.refreshViewport()
 		}
 		cmds = append(cmds, cmd)
@@ -710,6 +736,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.animations {
 			m.animFrame++
 			if m.busy || len(m.entries) == 0 {
+				if m.trayHeight(m.mainPaneWidth()) != m.lastTrayH {
+					m.resizeLayout()
+				}
 				m.refreshViewport()
 			}
 			cmds = append(cmds, m.animTickCmd())
@@ -823,6 +852,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.trackTab(msg.Session)
 		}
+		m.activeTodos = msg.Todos
+		m.stepTrayHidden = false
+		m.stepTrayPinned = false
+		m.phaseTimer.reset()
 		m.entries = nil
 		for _, hm := range msg.Messages {
 			switch hm.Type {
@@ -857,6 +890,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.entries = append(m.entries, entry)
 			}
 		}
+		m.resizeLayout()
 		m.refreshViewport()
 		if m.opts.Prompt != "" && len(m.entries) == 0 && !m.busy {
 			p := m.opts.Prompt
@@ -1019,14 +1053,16 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c":
 			if m.busy && m.sessionID != "" {
 				m.busy = false
+				m.phaseTimer.freeze()
+				m.entries = append(m.entries, chatEntry{Role: "system", Text: "Interrupted.", Timestamp: time.Now()})
+				m.resizeLayout()
+				m.refreshViewport()
 				go func() {
 					resp, err := m.opts.Endpoint.Do(http.MethodPost, "/api/session/"+url.PathEscape(m.sessionID)+"/interrupt", nil, nil)
 					if err == nil {
 						_ = resp.Body.Close()
 					}
 				}()
-				m.entries = append(m.entries, chatEntry{Role: "system", Text: "Interrupted.", Timestamp: time.Now()})
-				m.refreshViewport()
 				return m, tea.Batch(cmds...)
 			}
 			return m, tea.Quit
@@ -1194,6 +1230,9 @@ func (m *tuiModel) matchActionKey(k string, cmds *[]tea.Cmd) bool {
 			m.refreshViewport()
 			*cmds = append(*cmds, m.setToast(fmt.Sprintf("Tool output expanded: %v", m.expandTools)))
 			return true
+		case "steps":
+			m.toggleStepTray(cmds)
+			return true
 		case "thinkFold":
 			m.thinkingCollapsed = !m.thinkingCollapsed
 			m.refreshViewport()
@@ -1264,6 +1303,8 @@ func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
 	}
 	m.busy = true
 	m.streamStart = time.Now()
+	m.phaseTimer.setPhase("thinking")
+	m.stepTrayHidden = false
 	m.streamChars = 0
 	m.liveTPS = 0
 	m.entries = append(m.entries, chatEntry{
@@ -1271,6 +1312,7 @@ func (m *tuiModel) submitText(text string, cmds *[]tea.Cmd) {
 		Text:      displayText,
 		Timestamp: time.Now(),
 	})
+	m.resizeLayout()
 	m.refreshViewport()
 	*cmds = append(*cmds, m.sendPromptCmd(fullText, imgs...))
 	if m.animations {
@@ -1286,6 +1328,7 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 	switch evt.Type {
 	case "session.step.started":
 		m.streamStart = time.Now()
+		m.phaseTimer.setPhase("thinking")
 		m.streamChars = 0
 		ag, _ := evt.Data["agent"].(string)
 		modStr := m.modelRef
@@ -1302,7 +1345,9 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 			Model:     modStr,
 			Timestamp: time.Now(),
 		})
+		m.resizeLayout()
 	case "session.reasoning.delta":
+		m.phaseTimer.setPhase("thinking")
 		delta, _ := evt.Data["delta"].(string)
 		if idx := m.lastAssistantIdx(); idx >= 0 {
 			m.entries[idx].Reasoning += delta
@@ -1313,6 +1358,7 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 			m.liveTPS = tps
 		}
 	case "session.text.delta":
+		m.phaseTimer.setPhase("responding")
 		delta, _ := evt.Data["delta"].(string)
 		if idx := m.lastAssistantIdx(); idx >= 0 {
 			m.entries[idx].Text += delta
@@ -1345,9 +1391,10 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 		inpB, _ := json.Marshal(evt.Data["input"])
 		if idx := m.lastAssistantIdx(); idx >= 0 {
 			m.entries[idx].Tools = append(m.entries[idx].Tools, chatTool{
-				ID: id, Name: name, Status: "running", Input: string(inpB),
+				ID: id, Name: name, Status: "running", Input: string(inpB), StartedAt: time.Now(),
 			})
 		}
+		m.phaseTimer.setPhase("tool:" + name)
 		if m.sound {
 			playSoundCue("tool")
 		}
@@ -1373,6 +1420,10 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 				}
 			}
 			m.activeTodos = todos
+			if c := computeStepCounts(todos); c.InProgress > 0 || c.Pending > 0 {
+				m.stepTrayHidden = false
+			}
+			m.resizeLayout()
 		}
 	case "permission.requested":
 		id, _ := evt.Data["id"].(string)
@@ -1454,11 +1505,15 @@ func (m *tuiModel) handleServerEvent(evt server.Event) {
 		}
 	case "session.execution.succeeded":
 		m.busy = false
+		m.phaseTimer.freeze()
+		m.resizeLayout()
 		if m.sound {
 			playSoundCue("ready")
 		}
 	case "session.execution.failed":
 		m.busy = false
+		m.phaseTimer.freeze()
+		m.resizeLayout()
 		errMsg := "execution failed"
 		if em, ok := evt.Data["error"].(map[string]any); ok {
 			if msg, ok := em["message"].(string); ok {
@@ -1490,8 +1545,20 @@ func (m *tuiModel) updateTool(id, status, out string) {
 		if m.entries[idx].Tools[i].ID == id {
 			m.entries[idx].Tools[i].Status = status
 			m.entries[idx].Tools[i].Output = out
-			return
+			m.entries[idx].Tools[i].EndedAt = time.Now()
+			break
 		}
+	}
+	hasRunning := false
+	for _, t := range m.entries[idx].Tools {
+		if t.Status == "running" {
+			hasRunning = true
+			m.phaseTimer.setPhase("tool:" + t.Name)
+			break
+		}
+	}
+	if !hasRunning && m.busy {
+		m.phaseTimer.setPhase("thinking")
 	}
 }
 
@@ -1679,6 +1746,27 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		m.expandTools = !m.expandTools
 		m.saveCLISetting("expandTools", m.expandTools)
 		*cmds = append(*cmds, m.setToast(fmt.Sprintf("Tool output expanded: %v", m.expandTools)))
+	case "steps", "todos", "checklist":
+		switch strings.ToLower(strings.TrimSpace(argStr)) {
+		case "clear":
+			m.activeTodos = nil
+			m.stepTrayHidden = false
+			m.stepTrayPinned = false
+			m.resizeLayout()
+			*cmds = append(*cmds, m.setToast("Cleared step checklist"))
+		case "show", "open":
+			m.stepTrayHidden = false
+			m.stepTrayPinned = true
+			m.resizeLayout()
+			*cmds = append(*cmds, m.setToast("Steps checklist expanded"))
+		case "hide":
+			m.stepTrayHidden = true
+			m.stepTrayPinned = false
+			m.resizeLayout()
+			*cmds = append(*cmds, m.setToast("Steps checklist collapsed"))
+		default:
+			m.toggleStepTray(cmds)
+		}
 	case "attach":
 		if argStr == "" {
 			*cmds = append(*cmds, m.setToast("Usage: /attach <file-or-image-path> (or /attach clear)"))
@@ -2890,7 +2978,9 @@ func (m *tuiModel) resizeLayout() {
 	if m.height >= 20 {
 		footerGap = 1
 	}
-	vpH := m.height - m.tabBarHeight() - m.promptBoxHeight() - footerGap - footerH
+	trayH := m.trayHeight(mainW)
+	m.lastTrayH = trayH
+	vpH := m.height - m.tabBarHeight() - trayH - m.promptBoxHeight() - footerGap - footerH
 	if vpH < 4 {
 		vpH = 4
 	}
@@ -2973,6 +3063,24 @@ func (m *tuiModel) refreshViewport() {
 						Todos []map[string]any `json:"todos"`
 					}
 					if json.Unmarshal([]byte(t.Input), &parsed) == nil && len(parsed.Todos) > 0 {
+						// When the live pinned step tray is showing the latest checklist, render a compact summary card
+						// in the transcript to avoid duplicate checklist boxes (unless expanded with Ctrl+O).
+						if i == len(m.entries)-1 && m.stepTrayVisible() && !m.expandTools {
+							sc := computeStepCounts(parsed.Todos)
+							foldHint := lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" (Ctrl+O expand)")
+							sumLine := lipgloss.NewStyle().Foreground(m.pal.Success).Render("✓") + " " +
+								lipgloss.NewStyle().Foreground(m.pal.Secondary).Bold(true).Render("todowrite") + " " +
+								lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(fmt.Sprintf("%d/%d steps", sc.Done, sc.Total)) +
+								foldHint
+							parts = append(parts, lipgloss.NewStyle().
+								Border(lipgloss.RoundedBorder()).
+								BorderForeground(m.pal.Border).
+								Background(m.pal.BgPanel).
+								Padding(0, 1).
+								Width(maxInt(20, mainW-2)).
+								Render(sumLine))
+							continue
+						}
 						parts = append(parts, renderTodoCard(parsed.Todos, mainW, m.pal))
 						continue
 					}
@@ -2988,10 +3096,32 @@ func (m *tuiModel) refreshViewport() {
 					toolTitle = renderShimmerText(t.Name, m.animFrame, m.pal.Secondary, lipgloss.Color("#ffffff"), m.animations)
 				}
 				diffBadge, diffBody := toolDiffSummary(t.Name, t.Input, contentW-6, m.pal, m.expandTools)
-				cardText := fmt.Sprintf("%s %s %s", icon, toolTitle, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(t.Input, contentW-24)))
+				durLabel := ""
+				if !t.StartedAt.IsZero() {
+					if t.Status == "running" {
+						durLabel = fmt.Sprintf("%ds", maxInt(0, int(time.Since(t.StartedAt).Seconds())))
+					} else if !t.EndedAt.IsZero() {
+						durLabel = formatElapsedCompact(t.EndedAt.Sub(t.StartedAt))
+					}
+				}
+				hasDetails := strings.TrimSpace(t.Output) != "" || diffBadge != ""
+				hintPart := ""
+				if hasDetails && contentW >= 46 {
+					if m.expandTools {
+						hintPart = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" (Ctrl+O ↑)")
+					} else {
+						hintPart = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" (Ctrl+O)")
+					}
+				}
+				durPart := ""
+				if durLabel != "" {
+					durPart = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" " + durLabel)
+				}
+				cardText := fmt.Sprintf("%s %s %s", icon, toolTitle, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(t.Input, maxInt(10, contentW-26))))
 				if diffBadge != "" {
 					cardText += "  " + diffBadge
 				}
+				cardText += durPart + hintPart
 				if diffBody != "" {
 					cardText += "\n" + diffBody
 				}
@@ -3047,15 +3177,6 @@ func (m *tuiModel) refreshViewport() {
 		}
 		blocks = append(blocks, block)
 		curLine += strings.Count(block, "\n") + 2 // +1 line +1 blank separator between blocks
-	}
-
-	if m.busy {
-		sp := renderBlockSpinner(m.spinnerStyle, m.animFrame, m.pal, m.animations)
-		think := renderShimmerText("Thinking…", m.animFrame, m.pal.Primary, lipgloss.Color("#ffffff"), m.animations)
-		if m.showTPS && m.liveTPS > 0 {
-			think += "  " + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(fmt.Sprintf("%.1f tok/s", m.liveTPS))
-		}
-		blocks = append(blocks, sp+" "+think)
 	}
 
 	m.viewport.SetContent(strings.Join(blocks, "\n\n"))
@@ -3140,18 +3261,28 @@ func (m *tuiModel) View() string {
 			vpView = acPopup
 		}
 	}
+	trayView := m.renderStepActivityTray(mainW)
+	trayH := 0
+	if trayView != "" {
+		trayH = lipgloss.Height(trayView)
+	}
 	promptBox := m.renderPromptBox(mainW)
 	footerGap := 0
 	if m.height >= 20 {
 		footerGap = 1
 	}
-	leftCol := lipgloss.JoinVertical(lipgloss.Left, vpView, promptBox)
+	var leftCol string
+	if trayView != "" {
+		leftCol = lipgloss.JoinVertical(lipgloss.Left, vpView, trayView, promptBox)
+	} else {
+		leftCol = lipgloss.JoinVertical(lipgloss.Left, vpView, promptBox)
+	}
 	if footerGap > 0 {
 		leftCol = lipgloss.JoinVertical(lipgloss.Left, leftCol, lipgloss.NewStyle().Background(m.pal.Bg).Width(mainW).Render(""))
 	}
 	var body string
 	if m.hasSidebar() {
-		sb := m.renderSidebar(30, m.viewport.Height+m.promptBoxHeight()+footerGap)
+		sb := m.renderSidebar(30, m.viewport.Height+trayH+m.promptBoxHeight()+footerGap)
 		body = lipgloss.NewStyle().Background(m.pal.Bg).Padding(0, 1).Render(
 			lipgloss.JoinHorizontal(lipgloss.Top, leftCol, " ", sb),
 		)
