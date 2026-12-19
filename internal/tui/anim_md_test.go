@@ -102,11 +102,16 @@ func TestStreamingTabsModalsTimelineAndSettings(t *testing.T) {
 	if m.tabBarHeight() != 0 {
 		t.Fatalf("expected headerless single session (tabBarHeight=0), got %d", m.tabBarHeight())
 	}
-	// Adding second session reveals compact 1-line tab strip
+	// Adding second session stays headerless by default unless showTabs is enabled in Settings
 	m.trackTab(db.SessionInfo{ID: "ses_2", Title: "Two"})
 	m.resizeLayout()
+	if m.tabBarHeight() != 0 {
+		t.Fatalf("expected headerless multi-session by default (tabBarHeight=0), got %d", m.tabBarHeight())
+	}
+	m.showTabs = true
+	m.resizeLayout()
 	if m.tabBarHeight() != 1 || !strings.Contains(m.View(), "1:One") || !strings.Contains(m.View(), "2:Two") {
-		t.Fatalf("expected compact session tabs when >=2 tabs open")
+		t.Fatalf("expected compact session tabs when showTabs=true and >=2 tabs open")
 	}
 
 	// Live streaming deltas + TPS update + no duplication on ended(streamed=true)

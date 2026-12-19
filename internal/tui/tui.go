@@ -203,6 +203,7 @@ type tuiModel struct {
 	showTPS        bool
 	renderMarkdown bool
 	expandTools    bool
+	showTabs       bool
 	animFrame      int
 	animLoopActive bool
 	toastStart     time.Time
@@ -363,6 +364,10 @@ func Run(ctx context.Context, opts Options) error {
 	if v, ok := cliCfg["expandTools"].(bool); ok {
 		expandTools = v
 	}
+	showTabs := false
+	if v, ok := cliCfg["showTabs"].(bool); ok {
+		showTabs = v
+	}
 	thinking := true
 	if v, ok := cliCfg["thinking"].(bool); ok {
 		thinking = v
@@ -403,6 +408,7 @@ func Run(ctx context.Context, opts Options) error {
 		showTPS:        showTPS,
 		renderMarkdown: renderMD,
 		expandTools:    expandTools,
+		showTabs:       showTabs,
 		agentName:      agentName,
 		modelRef:       modelRef,
 		input:          ti,
@@ -2128,6 +2134,7 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			{Label: "Markdown render", Hint: fmt.Sprintf("%v", m.renderMarkdown), Value: "markdown"},
 			{Label: "Expand tools", Hint: fmt.Sprintf("%v", m.expandTools), Value: "expandTools"},
 			{Label: "Sidebar", Hint: fmt.Sprintf("%v", m.sidebar), Value: "sidebar"},
+			{Label: "Session tab bar", Hint: fmt.Sprintf("%v", m.showTabs), Value: "showTabs"},
 			{Label: "Thinking display", Hint: fmt.Sprintf("%v", m.thinking), Value: "thinking"},
 			{Label: "Thinking level", Hint: m.currentVariantLabel(), Value: "variant"},
 			{Label: "Auto memory recall", Hint: fmt.Sprintf("%v", m.autoMemory), Value: "autoMemory"},
@@ -2659,6 +2666,12 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 				m.saveCLISetting("sidebar", m.sidebar)
 				m.resizeLayout()
 				m.openOverlay(overlaySettings)
+			case "showTabs":
+				m.showTabs = !m.showTabs
+				m.saveCLISetting("showTabs", m.showTabs)
+				m.resizeLayout()
+				m.refreshViewport()
+				m.openOverlay(overlaySettings)
 			case "thinking":
 				m.thinking = !m.thinking
 				m.saveCLISetting("thinking", m.thinking)
@@ -2895,7 +2908,7 @@ func (m *tuiModel) trackTab(ses db.SessionInfo) {
 }
 
 func (m *tuiModel) tabBarHeight() int {
-	if len(m.openTabs) >= 2 {
+	if m.showTabs && len(m.openTabs) >= 2 {
 		return 1
 	}
 	return 0
@@ -3320,7 +3333,7 @@ func (m *tuiModel) View() string {
 	}
 
 	var screen string
-	if len(m.openTabs) >= 2 {
+	if m.tabBarHeight() > 0 {
 		screen = lipgloss.JoinVertical(lipgloss.Left, m.renderTabBar(totalW+2), body, footer)
 	} else {
 		screen = lipgloss.JoinVertical(lipgloss.Left, body, footer)
