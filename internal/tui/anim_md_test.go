@@ -468,6 +468,15 @@ func TestPromptHistoryUndoAndImagePreview(t *testing.T) {
 	if !strings.Contains(memView, "AgentMemory (Built-in Permanent)") || !strings.Contains(memView, "Uses Bubble Tea") {
 		t.Fatalf("unexpected memory modal render:\n%s", memView)
 	}
+	// Built-in sequential-thinking card & /thoughts modal
+	scard := stripANSI(renderSequentialThoughtCard(`{"thought":"Break into steps","thoughtNumber":1,"totalThoughts":3,"revisesThought":0,"branchId":"alt"}`, "completed", 0, 70, paletteForTheme("opencode"), false))
+	if !strings.Contains(scard, "Thought 1/3") || !strings.Contains(scard, "alt") || !strings.Contains(scard, "Break into steps") {
+		t.Fatalf("unexpected sequential thought card:\n%s", scard)
+	}
+	thView := stripANSI(m.renderThoughtsModal())
+	if !strings.Contains(thView, "Sequential Thinking (Built-in Permanent)") {
+		t.Fatalf("unexpected thoughts modal render:\n%s", thView)
+	}
 }
 
 func lipglossWidth(s string) int {

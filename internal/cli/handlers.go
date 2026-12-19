@@ -27,6 +27,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/plugin"
 	"github.com/dzshowrav/dz-harness/internal/runner"
 	"github.com/dzshowrav/dz-harness/internal/server"
+	"github.com/dzshowrav/dz-harness/internal/thinking"
 	"github.com/dzshowrav/dz-harness/internal/tui"
 	"github.com/dzshowrav/dz-harness/internal/version"
 )
@@ -1370,6 +1371,21 @@ func handleMCPServeMemory(ctx *ParsedContext) int {
 			pid = "global"
 		}
 		if err := memory.ServeMCPStdio(context.Background(), store, pid, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	})
+}
+
+func handleMCPServeThinking(ctx *ParsedContext) int {
+	return withStore(func(g paths.Global, store *db.Store) int {
+		sid := ctx.FlagString("session")
+		if sid == "" {
+			sid = "mcp-stdio"
+		}
+		eng := thinking.NewEngine(store)
+		if err := thinking.ServeMCPStdio(context.Background(), eng, sid, os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

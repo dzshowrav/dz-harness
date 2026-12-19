@@ -30,6 +30,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/paths"
 	"github.com/dzshowrav/dz-harness/internal/plugin"
 	"github.com/dzshowrav/dz-harness/internal/provider"
+	"github.com/dzshowrav/dz-harness/internal/thinking"
 	"github.com/dzshowrav/dz-harness/internal/tools"
 	"github.com/dzshowrav/dz-harness/internal/version"
 )
@@ -77,6 +78,7 @@ type Server struct {
 	listener net.Listener
 	httpSrv  *http.Server
 	llm      *provider.Client
+	seqThink *thinking.Engine
 
 	mu           sync.RWMutex
 	subs         map[chan Event]struct{}
@@ -117,6 +119,7 @@ func Start(opts Options) (*Server, error) {
 		URL:      srvURL,
 		listener: ln,
 		llm:          provider.NewClient(),
+		seqThink:     thinking.NewEngine(opts.Store),
 		subs:         map[chan Event]struct{}{},
 		active:       map[string]context.CancelFunc{},
 		pairing:      map[string]int64{},
@@ -621,12 +624,33 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 				Type:   "builtin",
 				Status: mcp.ServerStatus{Status: "connected"},
 			},
+			{
+				Name:   "sequential-thinking",
+				Type:   "builtin",
+				Status: mcp.ServerStatus{Status: "connected"},
+			},
 		}
 		entries = append(entries, mcp.ListFromConfig(cfg)...)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"location": db.LocationRef{Directory: dir},
 			"data":     entries,
 		})
+	})
+
+	mux.HandleFunc("/api/thinking", func(w http.ResponseWriter, r *http.Request) {
+		sid := r.URL.Query().Get("sessionID")
+		if sid == "" {
+			sid = "default"
+		}
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, s.seqThink.State(sid))
+		case http.MethodDelete:
+			s.seqThink.Clear(sid)
+			writeJSON(w, http.StatusOK, map[string]any{"cleared": true, "sessionID": sid})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		}
 	})
 
 	mux.HandleFunc("/api/plugin", func(w http.ResponseWriter, r *http.Request) {
@@ -1695,6 +1719,7 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	}
 
 	toolSpecs := append(tools.Specs(), memory.Specs()...)
+	toolSpecs = append(toolSpecs, thinking.Spec())
 	customTools := map[string]plugin.CustomToolSpec{}
 	for _, ct := range plugin.DiscoverCustomTools(ctx, s.Opts.Global.Config, ses.Location.Directory) {
 		customTools[ct.Name] = ct
@@ -1887,7 +1912,9 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 						tc.Input = td.Input
 					}
 					t0 := time.Now()
-					if memory.IsMemoryTool(tc.Name) {
+					if tc.Name == "sequentialthinking" {
+						out, meta, toolErr = s.seqThink.Process(ses.ID, tc.Input)
+					} else if memory.IsMemoryTool(tc.Name) {
 						out, meta, toolErr = memory.Execute(s.Opts.Store, ses.ProjectID, tc.Name, tc.Input)
 					} else if ct, isCustom := customTools[tc.Name]; isCustom {
 						out, toolErr = plugin.ExecuteCustomTool(ctx, ct, ses.Location.Directory, tc.Input)

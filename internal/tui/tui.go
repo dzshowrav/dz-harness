@@ -27,6 +27,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/provider"
 	"github.com/dzshowrav/dz-harness/internal/runner"
 	"github.com/dzshowrav/dz-harness/internal/server"
+	"github.com/dzshowrav/dz-harness/internal/thinking"
 	"github.com/dzshowrav/dz-harness/internal/version"
 )
 
@@ -70,6 +71,7 @@ const (
 	overlayTerminal
 	overlayLSP
 	overlayMemory
+	overlayThoughts
 )
 
 type animTickMsg struct{}
@@ -237,6 +239,7 @@ type tuiModel struct {
 	memQuery          string
 	memInputMode      string
 	memInput          textinput.Model
+	seqState          thinking.SessionState
 	subagents         []db.SessionInfo
 
 	eventCh chan tea.Msg
@@ -773,6 +776,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Footer: "Esc close",
 		}
 		m.overlay = overlayInfo
+
+	case thoughtsLoadedMsg:
+		if msg.Err != "" {
+			cmds = append(cmds, m.setToast("Thoughts: "+msg.Err))
+		} else {
+			m.seqState = msg.State
+		}
 
 	case loadedDataMsg:
 		m.models = msg.Models
@@ -1695,6 +1705,10 @@ func (m *tuiModel) handleSlashCommand(raw string, cmds *[]tea.Cmd) bool {
 		m.overlayIndex = 0
 		m.overlay = overlayMemory
 		*cmds = append(*cmds, m.loadMemoryCmd())
+	case "thoughts", "seq", "sequential":
+		m.overlayIndex = 0
+		m.overlay = overlayThoughts
+		*cmds = append(*cmds, m.loadThoughtsCmd())
 	case "keybinds":
 		m.keybindEdit = ""
 		m.openOverlay(overlayKeybinds)
@@ -2184,6 +2198,9 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 	}
 	if m.overlay == overlayMemory {
 		return m.handleMemoryKey(msg, cmds)
+	}
+	if m.overlay == overlayThoughts {
+		return m.handleThoughtsKey(msg, cmds)
 	}
 	if m.overlay == overlayLSP {
 		switch msg.String() {
@@ -2925,6 +2942,12 @@ func (m *tuiModel) refreshViewport() {
 				parts = append(parts, renderThinkingCard(e.Reasoning, m.animFrame, mainW, m.pal, isLastStreaming, m.thinkingCollapsed, m.animations))
 			}
 			for _, t := range e.Tools {
+				if t.Name == "sequentialthinking" {
+					if scard := renderSequentialThoughtCard(t.Input, t.Status, m.animFrame, mainW, m.pal, m.animations); scard != "" {
+						parts = append(parts, scard)
+						continue
+					}
+				}
 				if t.Name == "todowrite" && t.Status == "completed" {
 					var parsed struct {
 						Todos []map[string]any `json:"todos"`
@@ -3179,6 +3202,9 @@ func (m *tuiModel) renderOverlay() string {
 	}
 	if m.overlay == overlayMemory {
 		return m.renderMemoryModal()
+	}
+	if m.overlay == overlayThoughts {
+		return m.renderThoughtsModal()
 	}
 	if m.overlay == overlayLSP {
 		return m.renderLSPModal()

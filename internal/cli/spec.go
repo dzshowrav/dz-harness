@@ -354,6 +354,15 @@ func BuildRootSpec() *CommandSpec {
 						},
 						Handler: handleMCPServeMemory,
 					},
+					{
+						Name:          "serve-thinking",
+						Description:   "Run the built-in permanent sequential-thinking MCP server over stdio",
+						HasStandalone: true,
+						Flags: []FlagSpec{
+							{Name: "session", Kind: FlagString, Description: "Session ID for persisted thought chain state"},
+						},
+						Handler: handleMCPServeThinking,
+					},
 				},
 			},
 			{
