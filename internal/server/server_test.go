@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -10,9 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dzshowrav/dz-harness/internal/db"
 	"github.com/dzshowrav/dz-harness/internal/paths"
+	"github.com/dzshowrav/dz-harness/internal/tools"
 )
 
 func testGlobals(t *testing.T, root string) paths.Global {
@@ -452,5 +455,46 @@ func TestOpenAPIAndExtendedEndpoints(t *testing.T) {
 	}
 	if err := StopTunnel(g); err != nil {
 		t.Fatalf("StopTunnel failed: %v", err)
+	}
+
+	// Expired session token must be rejected
+	auth := AuthConfig{Username: "dz", Password: "secret"}
+	validTok := auth.IssueSessionToken(time.Now())
+	if !auth.VerifySessionToken(validTok) {
+		t.Fatalf("expected fresh session token to be valid")
+	}
+	expiredTok := fmt.Sprintf("%d.%s", time.Now().Unix()-10, signToken("secret", fmt.Sprintf("%d", time.Now().Unix()-10), sessionKeyLabel))
+	if auth.VerifySessionToken(expiredTok) {
+		t.Fatalf("expected expired session token to be rejected")
+	}
+
+	// Symlink escape guard on /api/fs/read/
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(outside, []byte("top-secret"), 0o644)
+	linkPath := filepath.Join(work, "escape.txt")
+	if os.Symlink(outside, linkPath) == nil {
+		resp, _ = doReq(http.MethodGet, "/api/fs/read/escape.txt?directory="+url.QueryEscape(work), nil)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for symlink escape, got %d", resp.StatusCode)
+		}
+	}
+
+	// SQLite-persisted todos survive in-memory cache clear
+	resp, _ = doReq(http.MethodPut, "/api/session/"+utSes.ID+"/todo", map[string]any{
+		"todos": []map[string]any{{"content": "persist me", "status": "pending"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT todo failed: %d", resp.StatusCode)
+	}
+	tools.SetTodos(work, nil)
+	resp, raw = doReq(http.MethodGet, "/api/session/"+utSes.ID+"/todo", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "persist me") {
+		t.Fatalf("expected persisted todo from SQLite; got %d %s", resp.StatusCode, string(raw))
+	}
+
+	// /api/mcp/tools returns 200
+	resp, raw = doReq(http.MethodGet, "/api/mcp/tools?directory="+url.QueryEscape(work), nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"tools"`) {
+		t.Fatalf("/api/mcp/tools failed: %d %s", resp.StatusCode, string(raw))
 	}
 }

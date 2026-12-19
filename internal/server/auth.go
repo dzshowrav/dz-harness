@@ -50,7 +50,7 @@ func (a AuthConfig) IssueSessionToken(now time.Time) string {
 	return fmt.Sprintf("%s.%s", stamp, signToken(a.Password, stamp, sessionKeyLabel))
 }
 
-// VerifySessionToken validates a signed session token.
+// VerifySessionToken validates a signed session token and rejects expired tokens.
 func (a AuthConfig) VerifySessionToken(token string) bool {
 	if a.Password == "" {
 		return false
@@ -59,7 +59,11 @@ func (a AuthConfig) VerifySessionToken(token string) bool {
 	if len(parts) != 2 {
 		return false
 	}
-	if _, err := strconv.ParseInt(parts[0], 10, 64); err != nil {
+	exp, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return false
+	}
+	if time.Now().Unix() > exp {
 		return false
 	}
 	expected := signToken(a.Password, parts[0], sessionKeyLabel)

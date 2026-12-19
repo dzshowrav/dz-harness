@@ -23,6 +23,7 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/agent"
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/db"
+	"github.com/dzshowrav/dz-harness/internal/lsp"
 	"github.com/dzshowrav/dz-harness/internal/mcp"
 	"github.com/dzshowrav/dz-harness/internal/models"
 	"github.com/dzshowrav/dz-harness/internal/paths"
@@ -140,8 +141,19 @@ func Start(opts Options) (*Server, error) {
 	return s, nil
 }
 
-// Close shuts down the server and cleans up registration if owned.
+// Close shuts down the server, warm LSP clients, live PTY sessions, and removes owned registration.
 func (s *Server) Close() error {
+	lsp.DefaultManager.CloseAll()
+	livePTYMu.Lock()
+	ptys := make([]*livePTY, 0, len(livePTYMap))
+	for k, lp := range livePTYMap {
+		ptys = append(ptys, lp)
+		delete(livePTYMap, k)
+	}
+	livePTYMu.Unlock()
+	for _, lp := range ptys {
+		lp.closePTY()
+	}
 	if s.Opts.RegFile != "" {
 		if reg, err := ReadRegistration(s.Opts.RegFile); err == nil && reg != nil && reg.ID == s.Opts.ServiceID {
 			_ = os.Remove(s.Opts.RegFile)
@@ -1029,12 +1041,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 					return
 				}
-				tools.SetTodos(ses.Location.Directory, body.Todos)
+				s.savePersistedTodos(ses.Location.Directory, body.Todos)
 				s.publish(Event{Type: "todo.updated", Location: &db.LocationRef{Directory: ses.Location.Directory}, Data: map[string]any{"sessionID": sid, "todos": body.Todos}})
 				writeJSON(w, http.StatusOK, map[string]any{"todos": body.Todos})
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"todos": tools.GetTodos(ses.Location.Directory)})
+			writeJSON(w, http.StatusOK, map[string]any{"todos": s.loadPersistedTodos(ses.Location.Directory)})
 		case "shell":
 			ses, err := s.Opts.Store.GetSession(sid)
 			if err != nil || ses == nil {
@@ -1393,22 +1405,127 @@ func (s *Server) compactSession(ctx context.Context, ses *db.SessionInfo, msgs [
 	return summary, false
 }
 
-func (s *Server) resolveSessionModel(ses *db.SessionInfo, cfg map[string]any) (providerID, modelID string) {
-	providerID, modelID = "opencode", "big-pickle"
-	cliCfg, _, cliErr := config.LoadCLIConfig(s.Opts.Global)
-	if ses.Model != nil && ses.Model.ProviderID != "" {
-		providerID = ses.Model.ProviderID
-		modelID = ses.Model.ID
-	} else if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
-		parts := strings.SplitN(m, "/", 2)
-		providerID, modelID = parts[0], parts[1]
-	} else if cliErr == nil {
-		if m, ok := cliCfg["model"].(string); ok && strings.Contains(m, "/") {
-			parts := strings.SplitN(m, "/", 2)
-			providerID, modelID = parts[0], parts[1]
+func (s *Server) loadPersistedTodos(dir string) []map[string]any {
+	items := tools.GetTodos(dir)
+	if len(items) > 0 {
+		return items
+	}
+	if raw, ok := s.Opts.Store.GetKV("todos:" + dir); ok && raw != "" {
+		var parsed []map[string]any
+		if json.Unmarshal([]byte(raw), &parsed) == nil && len(parsed) > 0 {
+			tools.SetTodos(dir, parsed)
+			return parsed
 		}
 	}
-	return providerID, modelID
+	return []map[string]any{}
+}
+
+func (s *Server) savePersistedTodos(dir string, items []map[string]any) {
+	tools.SetTodos(dir, items)
+	if b, err := json.Marshal(items); err == nil {
+		_ = s.Opts.Store.SetKV("todos:"+dir, string(b))
+	}
+}
+
+func estimateMessagesTokens(msgs []provider.Message) int {
+	total := 0
+	for _, m := range msgs {
+		total += len(m.Content)/4 + 8
+		for _, tc := range m.ToolCalls {
+			jb, _ := json.Marshal(tc.Input)
+			total += len(jb)/4 + 12
+		}
+	}
+	return total
+}
+
+func lookupModelContext(providerID, modelID string) int {
+	for _, m := range models.ActiveModels(nil) {
+		if m.ProviderID == providerID && m.ID == modelID {
+			return m.Context
+		}
+	}
+	return 0
+}
+
+func (s *Server) resolveSessionModel(ses *db.SessionInfo, cfg map[string]any) (providerID, modelID string) {
+	cliCfg, _, cliErr := config.LoadCLIConfig(s.Opts.Global)
+	if ses != nil && ses.Model != nil && ses.Model.ProviderID != "" {
+		return ses.Model.ProviderID, ses.Model.ID
+	}
+	if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
+		parts := strings.SplitN(m, "/", 2)
+		return parts[0], parts[1]
+	}
+	if cliErr == nil {
+		if m, ok := cliCfg["model"].(string); ok && strings.Contains(m, "/") {
+			parts := strings.SplitN(m, "/", 2)
+			return parts[0], parts[1]
+		}
+	}
+	// Prefer a connected/configured custom or credentialed provider over the rate-limited public gateway.
+	if provs, ok := cfg["provider"].(map[string]any); ok {
+		for pid, raw := range provs {
+			pm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if mods, ok := pm["models"].(map[string]any); ok {
+				for mid := range mods {
+					if pid != "opencode" {
+						return pid, mid
+					}
+				}
+			}
+		}
+	}
+	return "opencode", "big-pickle"
+}
+
+func (s *Server) executeChildSubagent(ctx context.Context, parent *db.SessionInfo, agentName, desc, prompt string) (string, map[string]any, error) {
+	if strings.TrimSpace(prompt) == "" {
+		return "", nil, fmt.Errorf("prompt is required")
+	}
+	if agentName == "" {
+		agentName = "explore"
+	}
+	title := strings.TrimSpace(desc)
+	if title == "" {
+		title = deriveSessionTitle(prompt)
+	}
+	pid := parent.ID
+	child, err := s.Opts.Store.CreateSession("", parent.Location.Directory, title, agentName, parent.Model, &pid, false)
+	if err != nil {
+		return "", nil, err
+	}
+	s.publish(Event{
+		Type:     "session.updated",
+		Location: &db.LocationRef{Directory: parent.Location.Directory},
+		Data:     map[string]any{"sessionID": child.ID, "parentID": pid, "title": child.Title, "agent": agentName},
+	})
+	_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+		ID:        db.NewID("msg"),
+		SessionID: child.ID,
+		Type:      "user",
+		Text:      prompt,
+		Content:   []db.SessionPart{{Type: "text", Text: prompt}},
+	})
+	s.runPromptLoopOpts(&child, db.NewID("msg"), prompt, true, nil)
+	msgs, _ := s.Opts.Store.ListMessages(child.ID, false, 40)
+	var lastText string
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Type == "assistant" && strings.TrimSpace(msgs[i].Text) != "" {
+			lastText = msgs[i].Text
+			break
+		}
+		if msgs[i].Type == "idle" && msgs[i].Outcome == "failed" {
+			return "", map[string]any{"sessionID": child.ID, "agent": agentName}, fmt.Errorf("subagent failed: %v", msgs[i].Error)
+		}
+	}
+	if lastText == "" {
+		lastText = "(subagent completed with no text output)"
+	}
+	return lastText, map[string]any{"sessionID": child.ID, "parentID": pid, "agent": agentName}, nil
 }
 
 func (s *Server) runPromptLoop(ses *db.SessionInfo, promptID, userText string) {
@@ -1456,20 +1573,10 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 	go plugin.RunHook(ctx, s.Opts.Global.Config, ses.Location.Directory, "prompt.started", map[string]any{"sessionID": ses.ID, "text": userText})
 
 	cfg := s.configWithCredentials(ses.Location.Directory)
-	providerID, modelID := "opencode", "big-pickle"
+	providerID, modelID := s.resolveSessionModel(ses, cfg)
 	cliCfg, _, cliErr := config.LoadCLIConfig(s.Opts.Global)
-	if ses.Model != nil && ses.Model.ProviderID != "" {
-		providerID = ses.Model.ProviderID
-		modelID = ses.Model.ID
-	} else if m, ok := cfg["model"].(string); ok && strings.Contains(m, "/") {
-		parts := strings.SplitN(m, "/", 2)
-		providerID, modelID = parts[0], parts[1]
-	} else if cliErr == nil {
-		if m, ok := cliCfg["model"].(string); ok && strings.Contains(m, "/") {
-			parts := strings.SplitN(m, "/", 2)
-			providerID, modelID = parts[0], parts[1]
-		}
-	}
+	// Hydrate persisted todos from SQLite so todoread/todowrite survive restarts.
+	_ = s.loadPersistedTodos(ses.Location.Directory)
 	variant := ""
 	if ses.Model != nil && ses.Model.Variant != "" {
 		variant = ses.Model.Variant
@@ -1545,6 +1652,26 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 		}
 	}
 
+	// Auto-compact history before overflowing model context window (85% threshold).
+	if ctxWin := lookupModelContext(providerID, modelID); ctxWin >= 16000 && len(history) > 4 {
+		if estimateMessagesTokens(msgs) > int(float64(ctxWin)*0.85) {
+			summary, usedLLM := s.compactSession(ctx, ses, history)
+			_ = s.Opts.Store.AppendMessage(db.SessionMessage{
+				ID:        db.NewID("msg"),
+				SessionID: ses.ID,
+				Type:      "compaction",
+				Text:      summary,
+				Content:   []db.SessionPart{{Type: "text", Text: summary}},
+			})
+			s.publish(Event{
+				Type:     "session.compacted",
+				Location: loc,
+				Data:     map[string]any{"sessionID": ses.ID, "summary": summary, "auto": true, "llm": usedLLM},
+			})
+			msgs = append(msgs[:1], provider.Message{Role: "system", Content: "Previous session summary:\n" + summary}, provider.Message{Role: "user", Content: userText, Images: images})
+		}
+	}
+
 	toolSpecs := tools.Specs()
 	customTools := map[string]plugin.CustomToolSpec{}
 	for _, ct := range plugin.DiscoverCustomTools(ctx, s.Opts.Global.Config, ses.Location.Directory) {
@@ -1554,6 +1681,38 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 			Description: ct.Description,
 			Parameters:  ct.Schema,
 		})
+	}
+	type mcpBinding struct {
+		server string
+		tool   string
+		entry  map[string]any
+	}
+	mcpTools := map[string]mcpBinding{}
+	if mcpMap, ok := cfg["mcp"].(map[string]any); ok {
+		for sname, rawEntry := range mcpMap {
+			entry, ok := rawEntry.(map[string]any)
+			if !ok {
+				continue
+			}
+			if en, ok := entry["enabled"].(bool); ok && !en {
+				continue
+			}
+			mctx, mcancel := context.WithTimeout(ctx, 3*time.Second)
+			listed, merr := mcp.ListTools(mctx, sname, entry)
+			mcancel()
+			if merr != nil {
+				continue
+			}
+			for _, mt := range listed {
+				alias := "mcp__" + sname + "__" + mt.Name
+				mcpTools[alias] = mcpBinding{server: sname, tool: mt.Name, entry: entry}
+				toolSpecs = append(toolSpecs, provider.ToolSpec{
+					Name:        alias,
+					Description: mt.Description,
+					Parameters:  mt.InputSchema,
+				})
+			}
+		}
 	}
 	const maxSteps = 12
 	for step := 0; step < maxSteps; step++ {
@@ -1708,6 +1867,16 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 					t0 := time.Now()
 					if ct, isCustom := customTools[tc.Name]; isCustom {
 						out, toolErr = plugin.ExecuteCustomTool(ctx, ct, ses.Location.Directory, tc.Input)
+					} else if mb, isMCP := mcpTools[tc.Name]; isMCP {
+						out, toolErr = mcp.CallTool(ctx, mb.entry, mb.tool, tc.Input)
+					} else if (tc.Name == "subagent" || tc.Name == "task") && ses.ParentID == nil {
+						ag, _ := tc.Input["subagent_type"].(string)
+						if ag == "" {
+							ag, _ = tc.Input["agent"].(string)
+						}
+						desc, _ := tc.Input["description"].(string)
+						pr, _ := tc.Input["prompt"].(string)
+						out, meta, toolErr = s.executeChildSubagent(ctx, ses, ag, desc, pr)
 					} else {
 						out, meta, toolErr = tools.Execute(ctx, ses.Location.Directory, tc.Name, tc.Input)
 					}
@@ -1722,11 +1891,18 @@ func (s *Server) runPromptLoopOpts(ses *db.SessionInfo, promptID, userText strin
 				}
 			}
 			if toolErr == nil && tc.Name == "todowrite" {
-				if todos, ok := meta["todos"]; ok {
+				if todos, ok := meta["todos"].([]map[string]any); ok {
+					s.savePersistedTodos(ses.Location.Directory, todos)
 					s.publish(Event{
 						Type:     "todo.updated",
 						Location: loc,
 						Data:     map[string]any{"sessionID": ses.ID, "todos": todos},
+					})
+				} else if todosAny, ok := meta["todos"]; ok {
+					s.publish(Event{
+						Type:     "todo.updated",
+						Location: loc,
+						Data:     map[string]any{"sessionID": ses.ID, "todos": todosAny},
 					})
 				}
 			}

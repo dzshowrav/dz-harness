@@ -261,7 +261,10 @@ func (m *tuiModel) compactSessionCmd() tea.Cmd {
 }
 
 func (m *tuiModel) renameSessionCmd(title string) tea.Cmd {
-	sid := m.sessionID
+	return m.renameSessionByIDCmd(m.sessionID, title)
+}
+
+func (m *tuiModel) renameSessionByIDCmd(sid, title string) tea.Cmd {
 	return func() tea.Msg {
 		if sid == "" || strings.TrimSpace(title) == "" {
 			return actionResultMsg{Err: "Provide a session title"}
@@ -272,7 +275,25 @@ func (m *tuiModel) renameSessionCmd(title string) tea.Cmd {
 			return actionResultMsg{Err: err.Error()}
 		}
 		_ = resp.Body.Close()
-		return actionResultMsg{Toast: "Renamed session", Title: title}
+		msg := actionResultMsg{Toast: "Renamed session", Reload: true}
+		if sid == m.sessionID {
+			msg.Title = title
+		}
+		return msg
+	}
+}
+
+func (m *tuiModel) deleteSessionByIDCmd(sid string) tea.Cmd {
+	return func() tea.Msg {
+		if sid == "" {
+			return actionResultMsg{Err: "No session selected"}
+		}
+		resp, err := m.opts.Endpoint.Do(http.MethodDelete, "/api/session/"+url.PathEscape(sid), nil, nil)
+		if err != nil {
+			return actionResultMsg{Err: err.Error()}
+		}
+		_ = resp.Body.Close()
+		return actionResultMsg{Toast: "Deleted session", Reload: true}
 	}
 }
 

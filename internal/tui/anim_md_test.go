@@ -446,6 +446,20 @@ func TestPromptHistoryUndoAndImagePreview(t *testing.T) {
 	if !strings.Contains(lspView, "Probed Servers") || !strings.Contains(lspView, "Warm Active Sessions") {
 		t.Fatalf("unexpected LSP modal render:\n%s", lspView)
 	}
+
+	// Inline tool card diff summary & expanded unified diff
+	badge, expanded := toolDiffSummary("edit", `{"filePath":"a.go","oldString":"foo\nbar","newString":"baz"}`, 60, paletteForTheme("opencode"), true)
+	if !strings.Contains(stripANSI(badge), "+1/-2") || !strings.Contains(stripANSI(expanded), "-foo") || !strings.Contains(stripANSI(expanded), "+baz") {
+		t.Fatalf("unexpected tool inline diff: badge=%q expanded=%q", stripANSI(badge), stripANSI(expanded))
+	}
+	// Clipboard image path detection
+	if got := parseImagePathIfExists(tmpImg, ""); got != tmpImg {
+		t.Fatalf("expected clipboard image path detected, got %q", got)
+	}
+	// Scroll-lock badge
+	if !strings.Contains(stripANSI(renderScrollLockBadge(60, paletteForTheme("opencode"))), "Latest") {
+		t.Fatalf("expected scroll-lock badge text")
+	}
 }
 
 func lipglossWidth(s string) int {

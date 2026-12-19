@@ -8,9 +8,13 @@
 ## 2. Core Subsystems
 - **CLI Engine** (`cmd/dz-harness/`, `internal/cli/`): 55+ commands/subcommands, 6 static shell completions, `cloudflared` tunnel support on `pair --remote`.
 - **Configuration & Credentials** (`internal/paths/`, `internal/config/`): XDG discovery, JSONC support, `{env:}`/`{file:}` substitution, secret redaction, `cli.json` persistence (theme, model, variant, thinking, sidebar, animations, spinner, sound, tps, markdown, expandTools, mouse, keybinds), custom provider CRUD.
-- **Provider Engine** (`internal/provider/`): OpenAI/OpenRouter, Anthropic SSE, Gemini `generateContent` — streaming deltas, reasoning parsing (`reasoning_content`, `delta.reasoning`, `reasoning_details`, `<think>`/`<thought>` chunk splitter, Gemini `thought:true`, Anthropic `thinking_delta`), thinking effort/budget mapping (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), multimodal vision base64 images, and Gemini `functionCall`/`functionResponse` multi-step history.
+- **Provider Engine** (`internal/provider/`): OpenAI/OpenRouter, Anthropic SSE (multi-system concat + `cache_control` prompt caching + merged `tool_result`), Gemini `generateContent` (merged `functionResponse`) — retry/exponential backoff on transient `429`/`5xx`, streaming reasoning deltas, 8 thinking levels, multimodal vision base64 images.
+- **MCP, Tools & ACP** (`internal/mcp/`, `internal/tools/`, `internal/acp/`):
+  - Full MCP JSON-RPC client (`initialize`, `tools/list`, `tools/call`, `resources/list`) over HTTP (with SSE unwrap) and stdio, auto-injected as `mcp__<server>__<tool>` into LLM loops; `clientInfo.name = "dz-harness"`.
+  - Built-in tools: `read`, `write`, `edit`, `multiedit`, `patch`, `glob`, `grep`, `list`, `shell`, `webfetch`, `websearch`, `todowrite`/`todoread` (SQLite-persisted via `kv`), `question`, `skill`, `subagent`/`task` (real child session linked via `parentID`), and `lsp` (queries warm LSP manager).
+  - ACP server (`dz-harness acp`) with `initialize`, `session/new`, `session/load`, live `session/update` SSE streaming, and `session/cancel`.
 - **HTTP v2 Server & Offline Web UI** (`internal/server/`):
-  - 175 OpenAPI 3.1 routes (`/openapi.json`), Basic/Bearer/HMAC auth, SSE `/api/event`, SQLite-backed `job`, `inbox`, `artifact`, `permission`, `revert`, `push`, and real `usage/limits`.
+  - 175 OpenAPI 3.1 routes (`/openapi.json`), Basic/Bearer/HMAC auth with token expiry enforcement, symlink-safe `/api/fs/read/`, graceful `Close()` tearing down warm LSPs and live PTYs, auto-compaction at 85% context window.
   - Pure-Go single-file offline Web UI (`/`) with live SSE chat, collapsible Thinking card, Diff, Files, Todos, interactive raw Terminal tab, LSP status/diagnostics tab, Providers, and Thinking Level selector.
   - Pure-Go Linux `/dev/ptmx` raw PTY engine (`pty_unix.go`) with live SSE streaming, raw key input, and `TIOCSWINSZ` resize (plus batch fallback).
   - Managed `cloudflared` tunnel lifecycle (`tunnel.go`, `tunnel.json`, `pair --remote|--status|--stop`, integrated with `service status`/`service stop`).

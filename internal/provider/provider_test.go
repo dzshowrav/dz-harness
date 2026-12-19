@@ -239,3 +239,47 @@ func TestGeminiToolHistoryAndVisionPayloads(t *testing.T) {
 		t.Fatalf("expected OpenAI multimodal image_url payload, got %s", string(oraw))
 	}
 }
+
+func TestAnthropicMultiSystemCacheAndRetry(t *testing.T) {
+	attempts := 0
+	var seenBody map[string]any
+	ant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporary"}`))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &seenBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+	}))
+	defer ant.Close()
+
+	c := NewClient()
+	res, err := c.Complete(context.Background(), "anthropic", "claude-sonnet-4-5", map[string]any{
+		"provider": map[string]any{"anthropic": map[string]any{"api": ant.URL, "wire": "anthropic", "options": map[string]any{"apiKey": "k"}}},
+	}, []Message{
+		{Role: "system", Content: "AGENT_SYS"},
+		{Role: "system", Content: "COMPACT_SUM"},
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "t1", Name: "read", Input: map[string]any{}}, {ID: "t2", Name: "list", Input: map[string]any{}}}},
+		{Role: "tool", ToolCallID: "t1", Name: "read", Content: "r1"},
+		{Role: "tool", ToolCallID: "t2", Name: "list", Content: "r2"},
+	}, []ToolSpec{{Name: "read", Description: "d", Parameters: map[string]any{"type": "object"}}}, nil)
+	if err != nil || res.Text != "ok" || attempts != 2 {
+		t.Fatalf("expected retry success on attempt 2, got attempts=%d res=%+v err=%v", attempts, res, err)
+	}
+	raw, _ := json.Marshal(seenBody)
+	for _, want := range []string{"AGENT_SYS", "COMPACT_SUM", "cache_control"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("expected %q in Anthropic body; got %s", want, string(raw))
+		}
+	}
+	msgs, _ := seenBody["messages"].([]any)
+	// user("hi"), assistant(2 tool_use), SINGLE merged user(2 tool_result)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 merged messages (strict alternation), got %d: %s", len(msgs), string(raw))
+	}
+}

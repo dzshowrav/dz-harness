@@ -17,6 +17,7 @@ import (
 
 	"github.com/dzshowrav/dz-harness/internal/config"
 	"github.com/dzshowrav/dz-harness/internal/paths"
+	"github.com/dzshowrav/dz-harness/internal/version"
 )
 
 // ServerStatus describes an MCP server's status.
@@ -25,11 +26,28 @@ type ServerStatus struct {
 	Error  string `json:"error,omitempty"`
 }
 
-// ServerEntry matches OpenCode's /api/mcp item.
+// ServerEntry matches the /api/mcp item schema.
 type ServerEntry struct {
 	Name   string       `json:"name"`
 	Type   string       `json:"type"` // "local" or "remote"
 	Status ServerStatus `json:"status"`
+}
+
+// ToolInfo represents a tool exposed by a connected MCP server.
+type ToolInfo struct {
+	Server      string         `json:"server"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	InputSchema map[string]any `json:"inputSchema,omitempty"`
+}
+
+// ResourceInfo represents a resource exposed by a connected MCP server.
+type ResourceInfo struct {
+	Server      string `json:"server"`
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MimeType    string `json:"mimeType,omitempty"`
 }
 
 // ListFromConfig returns configured MCP servers from merged config.
@@ -106,81 +124,294 @@ func AddToConfig(g paths.Global, directory, name string, entry map[string]any, g
 	return targetFile, nil
 }
 
+func initializeParams() map[string]any {
+	return map[string]any{
+		"protocolVersion": "2024-11-05",
+		"capabilities":    map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "dz-harness",
+			"version": version.Version,
+		},
+	}
+}
+
+func parseJSONRPCBody(raw []byte) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty MCP response")
+	}
+	// Handle SSE-wrapped JSON-RPC (`data: {...}`)
+	if bytes.Contains(trimmed, []byte("data:")) {
+		for _, ln := range bytes.Split(trimmed, []byte("\n")) {
+			ln = bytes.TrimSpace(ln)
+			if bytes.HasPrefix(ln, []byte("data:")) {
+				payload := bytes.TrimSpace(ln[len("data:"):])
+				var msg map[string]any
+				if json.Unmarshal(payload, &msg) == nil && (msg["result"] != nil || msg["error"] != nil) {
+					return msg, nil
+				}
+			}
+		}
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+func callHTTP(ctx context.Context, cfgEntry map[string]any, method string, params map[string]any) (map[string]any, int, error) {
+	u, _ := cfgEntry["url"].(string)
+	if u == "" {
+		return nil, 0, fmt.Errorf("missing MCP url")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  method,
+		"params":  params,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if hdrs, ok := cfgEntry["headers"].(map[string]any); ok {
+		for k, v := range hdrs {
+			if vs, ok := v.(string); ok {
+				req.Header.Set(k, vs)
+			}
+		}
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	msg, err := parseJSONRPCBody(raw)
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	if em, ok := msg["error"].(map[string]any); ok {
+		return nil, resp.StatusCode, fmt.Errorf("MCP error: %v", em["message"])
+	}
+	return msg, resp.StatusCode, nil
+}
+
+func callStdio(ctx context.Context, cfgEntry map[string]any, method string, params map[string]any) (map[string]any, error) {
+	cmdList, ok := cfgEntry["command"].([]any)
+	if !ok || len(cmdList) == 0 {
+		return nil, fmt.Errorf("invalid MCP server configuration")
+	}
+	args := make([]string, 0, len(cmdList))
+	for _, a := range cmdList {
+		if s, ok := a.(string); ok {
+			args = append(args, s)
+		}
+	}
+	if len(args) == 0 {
+		return nil, fmt.Errorf("empty MCP command")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, args[0], args[1:]...)
+	if envMap, ok := cfgEntry["environment"].(map[string]any); ok {
+		cmd.Env = os.Environ()
+		for k, v := range envMap {
+			if vs, ok := v.(string); ok {
+				cmd.Env = append(cmd.Env, k+"="+vs)
+			}
+		}
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	defer func() { _ = stdin.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
+	writeReq := func(id any, m string, p any) error {
+		obj := map[string]any{"jsonrpc": "2.0", "method": m, "params": p}
+		if id != nil {
+			obj["id"] = id
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			return err
+		}
+		_, err = stdin.Write(append(b, '\n'))
+		return err
+	}
+	reader := bufio.NewReader(stdout)
+	readResp := func(wantID int) (map[string]any, error) {
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				return nil, err
+			}
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			var msg map[string]any
+			if json.Unmarshal(line, &msg) != nil {
+				continue
+			}
+			if idf, ok := msg["id"].(float64); ok && int(idf) == wantID {
+				if em, ok := msg["error"].(map[string]any); ok {
+					return nil, fmt.Errorf("MCP error: %v", em["message"])
+				}
+				return msg, nil
+			}
+		}
+	}
+	if err := writeReq(1, "initialize", initializeParams()); err != nil {
+		return nil, err
+	}
+	initResp, err := readResp(1)
+	if err != nil {
+		return nil, err
+	}
+	if method == "initialize" {
+		return initResp, nil
+	}
+	_ = writeReq(nil, "notifications/initialized", map[string]any{})
+	if err := writeReq(2, method, params); err != nil {
+		return nil, err
+	}
+	return readResp(2)
+}
+
+func callServer(ctx context.Context, cfgEntry map[string]any, method string, params map[string]any) (map[string]any, error) {
+	if enabled, ok := cfgEntry["enabled"].(bool); ok && !enabled {
+		return nil, fmt.Errorf("MCP server disabled")
+	}
+	if u, ok := cfgEntry["url"].(string); ok && u != "" {
+		msg, _, err := callHTTP(ctx, cfgEntry, method, params)
+		return msg, err
+	}
+	return callStdio(ctx, cfgEntry, method, params)
+}
+
 // ProbeServer tests a configured MCP server via JSON-RPC `initialize`.
 func ProbeServer(ctx context.Context, cfgEntry map[string]any) ServerStatus {
 	if enabled, ok := cfgEntry["enabled"].(bool); ok && !enabled {
 		return ServerStatus{Status: "disabled"}
 	}
 	if u, ok := cfgEntry["url"].(string); ok && u != "" {
-		reqBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"opencode","version":"2.6.4"}}}`
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(reqBody))
-		if err != nil {
-			return ServerStatus{Status: "failed", Error: err.Error()}
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		if hdrs, ok := cfgEntry["headers"].(map[string]any); ok {
-			for k, v := range hdrs {
-				if vs, ok := v.(string); ok {
-					req.Header.Set(k, vs)
-				}
-			}
-		}
-		client := &http.Client{Timeout: 5 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			return ServerStatus{Status: "failed", Error: err.Error()}
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == 401 {
+		_, code, err := callHTTP(ctx, cfgEntry, "initialize", initializeParams())
+		if code == 401 {
 			return ServerStatus{Status: "needs_auth"}
 		}
-		if resp.StatusCode >= 400 {
-			return ServerStatus{Status: "failed", Error: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		if err != nil {
+			return ServerStatus{Status: "failed", Error: err.Error()}
 		}
 		return ServerStatus{Status: "connected"}
 	}
-	if cmdList, ok := cfgEntry["command"].([]any); ok && len(cmdList) > 0 {
-		args := make([]string, 0, len(cmdList))
-		for _, a := range cmdList {
-			if s, ok := a.(string); ok {
-				args = append(args, s)
-			}
+	if _, err := callStdio(ctx, cfgEntry, "initialize", initializeParams()); err != nil {
+		return ServerStatus{Status: "failed", Error: err.Error()}
+	}
+	return ServerStatus{Status: "connected"}
+}
+
+// ListTools queries `tools/list` on a configured MCP server.
+func ListTools(ctx context.Context, serverName string, cfgEntry map[string]any) ([]ToolInfo, error) {
+	msg, err := callServer(ctx, cfgEntry, "tools/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	res, _ := msg["result"].(map[string]any)
+	rawTools, _ := res["tools"].([]any)
+	out := make([]ToolInfo, 0, len(rawTools))
+	for _, it := range rawTools {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
 		}
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(cctx, args[0], args[1:]...)
-		if envMap, ok := cfgEntry["environment"].(map[string]any); ok {
-			cmd.Env = os.Environ()
-			for k, v := range envMap {
-				if vs, ok := v.(string); ok {
-					cmd.Env = append(cmd.Env, k+"="+vs)
+		name, _ := m["name"].(string)
+		if name == "" {
+			continue
+		}
+		desc, _ := m["description"].(string)
+		schema, _ := m["inputSchema"].(map[string]any)
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		out = append(out, ToolInfo{Server: serverName, Name: name, Description: desc, InputSchema: schema})
+	}
+	return out, nil
+}
+
+// CallTool invokes `tools/call` on a configured MCP server and returns flattened text output.
+func CallTool(ctx context.Context, cfgEntry map[string]any, toolName string, args map[string]any) (string, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
+	msg, err := callServer(ctx, cfgEntry, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": args,
+	})
+	if err != nil {
+		return "", err
+	}
+	res, _ := msg["result"].(map[string]any)
+	if isErr, _ := res["isError"].(bool); isErr {
+		return "", fmt.Errorf("MCP tool error: %v", res["content"])
+	}
+	if blocks, ok := res["content"].([]any); ok {
+		var parts []string
+		for _, b := range blocks {
+			if bm, ok := b.(map[string]any); ok {
+				if txt, ok := bm["text"].(string); ok {
+					parts = append(parts, txt)
+				} else {
+					jb, _ := json.Marshal(bm)
+					parts = append(parts, string(jb))
 				}
 			}
 		}
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return ServerStatus{Status: "failed", Error: err.Error()}
-		}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return ServerStatus{Status: "failed", Error: err.Error()}
-		}
-		if err := cmd.Start(); err != nil {
-			return ServerStatus{Status: "failed", Error: err.Error()}
-		}
-		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-		_, _ = io.WriteString(stdin, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"opencode\",\"version\":\"2.6.4\"}}}\n")
-		reader := bufio.NewReader(stdout)
-		line, err := reader.ReadBytes('\n')
-		if err != nil || !bytes.Contains(line, []byte(`"result"`)) {
-			msg := "failed to initialize"
-			if err != nil {
-				msg = err.Error()
-			}
-			return ServerStatus{Status: "failed", Error: msg}
-		}
-		return ServerStatus{Status: "connected"}
+		return strings.Join(parts, "\n"), nil
 	}
-	return ServerStatus{Status: "failed", Error: "invalid MCP server configuration"}
+	jb, _ := json.Marshal(res)
+	return string(jb), nil
+}
+
+// ListResources queries `resources/list` on a configured MCP server.
+func ListResources(ctx context.Context, serverName string, cfgEntry map[string]any) ([]ResourceInfo, error) {
+	msg, err := callServer(ctx, cfgEntry, "resources/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	res, _ := msg["result"].(map[string]any)
+	rawRes, _ := res["resources"].([]any)
+	out := make([]ResourceInfo, 0, len(rawRes))
+	for _, it := range rawRes {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		uri, _ := m["uri"].(string)
+		name, _ := m["name"].(string)
+		desc, _ := m["description"].(string)
+		mime, _ := m["mimeType"].(string)
+		out = append(out, ResourceInfo{Server: serverName, URI: uri, Name: name, Description: desc, MimeType: mime})
+	}
+	return out, nil
 }

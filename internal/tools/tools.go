@@ -334,6 +334,22 @@ func Execute(ctx context.Context, baseDir, name string, input map[string]any) (s
 	case "todowrite":
 		return executeTodoWrite(baseDir, input["todos"])
 
+	case "todoread":
+		return executeTodoRead(baseDir)
+
+	case "multiedit":
+		return executeMultiEdit(resolvePath(strArg("filePath", "file_path", "path")), input["edits"])
+
+	case "list", "ls":
+		target := baseDir
+		if p := strArg("path", "dir"); p != "" {
+			target = resolvePath(p)
+		}
+		return executeList(target, intArg("depth", 2))
+
+	case "lsp":
+		return executeLSP(ctx, baseDir, strArg("action"), strArg("file", "filePath", "path"), intArg("line", 1), intArg("col", 1), resolvePath)
+
 	case "question":
 		return executeQuestion(input["questions"])
 

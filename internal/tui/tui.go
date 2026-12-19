@@ -226,6 +226,9 @@ type tuiModel struct {
 	ptyScroll         int
 	ptyInput          textinput.Model
 	lspStatus         lspStatusMsg
+	pinnedSessions    map[string]bool
+	pinnedModels      map[string]bool
+	sessionRenameID   string
 	subagents         []db.SessionInfo
 
 	eventCh chan tea.Msg
@@ -357,6 +360,8 @@ func Run(ctx context.Context, opts Options) error {
 		variant:        variant,
 		mouseEnabled:   mouseEnabled,
 		keybinds:       keybinds,
+		pinnedSessions: loadStringSet(cliCfg, "pinnedSessions"),
+		pinnedModels:   loadStringSet(cliCfg, "pinnedModels"),
 		animations:     animations,
 		spinnerStyle:   spinnerStyle,
 		sound:          sound,
@@ -1021,6 +1026,27 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.submitText(val, &cmds)
 			return m, tea.Batch(cmds...)
 		default:
+			if msg.String() == "alt+g" {
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			}
+			if msg.String() == "ctrl+v" {
+				clip, err := readSystemClipboard()
+				if err != nil {
+					cmds = append(cmds, m.setToast(err.Error()))
+					return m, tea.Batch(cmds...)
+				}
+				if imgPath := parseImagePathIfExists(clip, m.dir); imgPath != "" {
+					m.attachments = append(m.attachments, imgPath)
+					m.resizeLayout()
+					cmds = append(cmds, m.setToast("Attached image from clipboard: "+filepath.Base(imgPath)))
+				} else if clip != "" {
+					m.input.InsertRunes([]rune(clip))
+					m.resizeLayout()
+					cmds = append(cmds, m.setToast("Pasted from clipboard"))
+				}
+				return m, tea.Batch(cmds...)
+			}
 			if msg.String() == "alt+x" {
 				cols := maxInt(40, minInt(90, m.width-10))
 				rows := maxInt(6, m.height-11)
@@ -1827,18 +1853,43 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			}
 		}
 	case overlayModels:
+		connected := m.connectedProviderSet()
+		var favs, conn, rest []overlayItem
 		for _, mod := range m.models {
 			ref := mod.ProviderID + "/" + mod.ID
-			hint := ""
-			if mod.Free {
-				hint = "free"
-			} else if mod.Context > 0 {
-				hint = fmt.Sprintf("%dk ctx", mod.Context/1000)
+			if q != "" && !strings.Contains(strings.ToLower(ref), q) {
+				continue
 			}
-			if q == "" || strings.Contains(strings.ToLower(ref), q) {
-				items = append(items, overlayItem{Label: ref, Hint: hint, Value: ref})
+			hintParts := []string{}
+			isFav := m.pinnedModels[ref]
+			if isFav {
+				hintParts = append(hintParts, "★ fav")
+			}
+			if mod.Free {
+				hintParts = append(hintParts, "free")
+			} else if mod.Context > 0 {
+				hintParts = append(hintParts, fmt.Sprintf("%dk ctx", mod.Context/1000))
+			}
+			if connected[mod.ProviderID] {
+				hintParts = append(hintParts, "connected")
+			}
+			lbl := ref
+			if isFav {
+				lbl = "★ " + ref
+			}
+			it := overlayItem{Label: lbl, Hint: strings.Join(hintParts, " • "), Value: ref}
+			switch {
+			case isFav:
+				favs = append(favs, it)
+			case connected[mod.ProviderID]:
+				conn = append(conn, it)
+			default:
+				rest = append(rest, it)
 			}
 		}
+		items = append(items, favs...)
+		items = append(items, conn...)
+		items = append(items, rest...)
 	case overlayAgents:
 		for _, a := range m.agents {
 			if q == "" || strings.Contains(strings.ToLower(a), q) {
@@ -1846,15 +1897,27 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			}
 		}
 	case overlaySessions:
-		for _, s := range m.sessions {
-			lbl := s.Title
-			if lbl == "" {
-				lbl = s.ID
+		if m.sessionRenameID != "" {
+			items = append(items, overlayItem{Label: "Save new session title", Hint: "Enter • Esc cancel", Value: "__ses_rename_save__"})
+		} else {
+			var pinned, normal []overlayItem
+			for _, s := range m.sessions {
+				lbl := s.Title
+				if lbl == "" {
+					lbl = s.ID
+				}
+				if q != "" && !strings.Contains(strings.ToLower(lbl+" "+s.ID), q) {
+					continue
+				}
+				hint := time.UnixMilli(s.Time.Updated).Local().Format("Jan 02 15:04")
+				if m.pinnedSessions[s.ID] {
+					pinned = append(pinned, overlayItem{Label: "★ " + lbl, Hint: "pin • " + hint, Value: s.ID})
+				} else {
+					normal = append(normal, overlayItem{Label: lbl, Hint: hint, Value: s.ID})
+				}
 			}
-			hint := time.UnixMilli(s.Time.Updated).Local().Format("Jan 02 15:04")
-			if q == "" || strings.Contains(strings.ToLower(lbl+" "+s.ID), q) {
-				items = append(items, overlayItem{Label: lbl, Hint: hint, Value: s.ID})
-			}
+			items = append(items, pinned...)
+			items = append(items, normal...)
 		}
 	case overlayThemes:
 		for _, name := range AvailableThemes() {
@@ -2134,6 +2197,7 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 		}
 		m.connectInteg = ""
 		m.connectPromptKey = false
+		m.sessionRenameID = ""
 		m.resetCustomWizard()
 		m.filterInput.EchoMode = textinput.EchoNormal
 		m.filterInput.Prompt = "> "
@@ -2156,7 +2220,81 @@ func (m *tuiModel) handleOverlayKey(msg tea.KeyMsg, cmds *[]tea.Cmd) tea.Cmd {
 			}
 		}
 		return nil
+	case "ctrl+f":
+		if m.overlay == overlayModels && m.overlayIndex < len(items) {
+			ref := items[m.overlayIndex].Value
+			if m.pinnedModels == nil {
+				m.pinnedModels = map[string]bool{}
+			}
+			if m.pinnedModels[ref] {
+				delete(m.pinnedModels, ref)
+				*cmds = append(*cmds, m.setToast("Unpinned model: "+ref))
+			} else {
+				m.pinnedModels[ref] = true
+				*cmds = append(*cmds, m.setToast("Pinned model ★ "+ref))
+			}
+			m.saveCLISetting("pinnedModels", saveStringSetSlice(m.pinnedModels))
+			return nil
+		}
+		if m.overlay == overlaySessions && m.sessionRenameID == "" && m.overlayIndex < len(items) {
+			sid := items[m.overlayIndex].Value
+			if m.pinnedSessions == nil {
+				m.pinnedSessions = map[string]bool{}
+			}
+			if m.pinnedSessions[sid] {
+				delete(m.pinnedSessions, sid)
+				*cmds = append(*cmds, m.setToast("Unpinned session"))
+			} else {
+				m.pinnedSessions[sid] = true
+				*cmds = append(*cmds, m.setToast("Pinned session ★"))
+			}
+			m.saveCLISetting("pinnedSessions", saveStringSetSlice(m.pinnedSessions))
+			return nil
+		}
+	case "ctrl+d":
+		if m.overlay == overlaySessions && m.sessionRenameID == "" && m.overlayIndex < len(items) {
+			sid := items[m.overlayIndex].Value
+			next := make([]db.SessionInfo, 0, len(m.sessions))
+			for _, s := range m.sessions {
+				if s.ID != sid {
+					next = append(next, s)
+				}
+			}
+			m.sessions = next
+			if m.overlayIndex >= len(m.sessions) && m.overlayIndex > 0 {
+				m.overlayIndex--
+			}
+			*cmds = append(*cmds, m.deleteSessionByIDCmd(sid))
+			return nil
+		}
+	case "ctrl+r":
+		if m.overlay == overlaySessions && m.sessionRenameID == "" && m.overlayIndex < len(items) {
+			sid := items[m.overlayIndex].Value
+			m.sessionRenameID = sid
+			m.filterInput.Prompt = "Title> "
+			m.filterInput.Placeholder = "New session title..."
+			m.filterInput.SetValue("")
+			m.overlayIndex = 0
+			return textinput.Blink
+		}
 	case "enter":
+		if m.overlay == overlaySessions && m.sessionRenameID != "" {
+			sid := m.sessionRenameID
+			newTitle := strings.TrimSpace(m.filterInput.Value())
+			m.sessionRenameID = ""
+			m.filterInput.Prompt = "> "
+			m.filterInput.Placeholder = "Type to filter..."
+			m.filterInput.SetValue("")
+			if newTitle != "" {
+				for i := range m.sessions {
+					if m.sessions[i].ID == sid {
+						m.sessions[i].Title = newTitle
+					}
+				}
+				*cmds = append(*cmds, m.renameSessionByIDCmd(sid, newTitle))
+			}
+			return nil
+		}
 		if m.overlay == overlayConnect && m.customStep > 0 {
 			val := strings.TrimSpace(m.filterInput.Value())
 			if len(items) > 0 && m.overlayIndex < len(items) && items[m.overlayIndex].Value == "__cancel_custom__" && val == "" {
@@ -2741,20 +2879,27 @@ func (m *tuiModel) refreshViewport() {
 				if t.Status == "running" {
 					toolTitle = renderShimmerText(t.Name, m.animFrame, m.pal.Secondary, lipgloss.Color("#ffffff"), m.animations)
 				}
-				cardText := fmt.Sprintf("%s %s %s", icon, toolTitle, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(t.Input, contentW-16)))
+				diffBadge, diffBody := toolDiffSummary(t.Name, t.Input, contentW-6, m.pal, m.expandTools)
+				cardText := fmt.Sprintf("%s %s %s", icon, toolTitle, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(t.Input, contentW-24)))
+				if diffBadge != "" {
+					cardText += "  " + diffBadge
+				}
+				if diffBody != "" {
+					cardText += "\n" + diffBody
+				}
 				if t.Output != "" {
 					if m.expandTools {
 						outStr := strings.TrimRight(t.Output, "\n")
-						if (t.Name == "patch" || t.Name == "edit") && (strings.Contains(outStr, "@@") || strings.Contains(outStr, "+++") || strings.Contains(outStr, "---")) {
+						if diffBody == "" && (t.Name == "patch" || t.Name == "edit") && (strings.Contains(outStr, "@@") || strings.Contains(outStr, "+++") || strings.Contains(outStr, "---")) {
 							cardText += "\n" + renderUnifiedDiff(outStr, contentW-6, m.pal)
-						} else {
+						} else if diffBody == "" {
 							outLines := strings.Split(outStr, "\n")
 							if len(outLines) > 40 {
 								outLines = append(outLines[:40], fmt.Sprintf("... (%d more lines)", len(outLines)-40))
 							}
 							cardText += "\n" + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(strings.Join(outLines, "\n"))
 						}
-					} else {
+					} else if diffBadge == "" {
 						preview := strings.ReplaceAll(strings.TrimSpace(t.Output), "\n", " ")
 						cardText += "\n  " + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(preview, contentW-6))
 					}
@@ -2868,6 +3013,14 @@ func (m *tuiModel) View() string {
 	}
 
 	vpView := m.viewport.View()
+	if m.overlay == overlayNone && m.acMode == acNone && len(m.entries) > 0 && !m.viewport.AtBottom() {
+		badge := renderScrollLockBadge(mainW, m.pal)
+		vpLines := strings.Split(vpView, "\n")
+		if len(vpLines) > 1 {
+			vpLines[len(vpLines)-1] = badge
+			vpView = strings.Join(vpLines, "\n")
+		}
+	}
 	if m.acMode != acNone && m.overlay == overlayNone {
 		acPopup := renderAutocompletePopup(mainW, m.viewport.Height, m.pal, m.acMode, m.acItems, m.acIndex)
 		acH := lipgloss.Height(acPopup)
@@ -3042,11 +3195,15 @@ func (m *tuiModel) renderOverlay() string {
 	title := "Command Palette"
 	switch m.overlay {
 	case overlayModels:
-		title = "Select Model"
+		title = "Select Model (Ctrl+F pin ★)"
 	case overlayAgents:
 		title = "Select Agent"
 	case overlaySessions:
-		title = "Switch Session"
+		if m.sessionRenameID != "" {
+			title = "Rename Session"
+		} else {
+			title = "Switch Session (Ctrl+F pin · Ctrl+R rename · Ctrl+D del)"
+		}
 	case overlayThemes:
 		title = "Select Theme (live preview)"
 	case overlaySettings:

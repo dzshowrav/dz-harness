@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dzshowrav/dz-harness/internal/lsp"
 	"github.com/dzshowrav/dz-harness/internal/provider"
 )
 
@@ -88,6 +89,61 @@ func extraSpecs() []provider.ToolSpec {
 					},
 				},
 				"required": []string{"todos"},
+			},
+		},
+		{
+			Name:        "todoread",
+			Description: "Read the current structured task list for the workspace session.",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			Name:        "multiedit",
+			Description: "Apply multiple exact string replacements sequentially to a single file.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filePath": map[string]any{"type": "string", "description": "Path to file"},
+					"edits": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"oldString":  map[string]any{"type": "string"},
+								"newString":  map[string]any{"type": "string"},
+								"replaceAll": map[string]any{"type": "boolean"},
+							},
+						},
+					},
+				},
+				"required": []string{"filePath", "edits"},
+			},
+		},
+		{
+			Name:        "list",
+			Description: "List files and directories inside a workspace directory.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":  map[string]any{"type": "string", "description": "Directory path (default workspace root)"},
+					"depth": map[string]any{"type": "integer", "description": "Max recursion depth (default 2)"},
+				},
+			},
+		},
+		{
+			Name:        "lsp",
+			Description: "Query the warm Language Server Protocol client for symbols, hover docs, definitions, references, completions, or diagnostics.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{"type": "string", "description": "symbols|hover|definition|references|completion|diagnostics"},
+					"file":   map[string]any{"type": "string", "description": "File path (required except diagnostics)"},
+					"line":   map[string]any{"type": "integer", "description": "1-based line number"},
+					"col":    map[string]any{"type": "integer", "description": "1-based column number"},
+				},
+				"required": []string{"action"},
 			},
 		},
 		{
@@ -355,6 +411,165 @@ func executeTodoWrite(baseDir string, rawTodos any) (string, map[string]any, err
 		lines = append(lines, fmt.Sprintf("%s %s", mark, content))
 	}
 	return strings.Join(lines, "\n"), map[string]any{"count": len(items), "todos": items}, nil
+}
+
+func executeTodoRead(baseDir string) (string, map[string]any, error) {
+	items := GetTodos(baseDir)
+	if len(items) == 0 {
+		return "No todos recorded.", map[string]any{"count": 0, "todos": items}, nil
+	}
+	var lines []string
+	for _, it := range items {
+		status, _ := it["status"].(string)
+		content, _ := it["content"].(string)
+		mark := "[ ]"
+		switch status {
+		case "completed", "done":
+			mark = "[x]"
+		case "in_progress":
+			mark = "[-]"
+		}
+		lines = append(lines, fmt.Sprintf("%s %s", mark, content))
+	}
+	return strings.Join(lines, "\n"), map[string]any{"count": len(items), "todos": items}, nil
+}
+
+func executeMultiEdit(filePath string, rawEdits any) (string, map[string]any, error) {
+	arr, ok := rawEdits.([]any)
+	if !ok || len(arr) == 0 {
+		return "", nil, fmt.Errorf("edits array is required")
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", nil, err
+	}
+	content := string(raw)
+	applied := 0
+	for i, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		oldStr, _ := m["oldString"].(string)
+		if oldStr == "" {
+			oldStr, _ = m["old_string"].(string)
+		}
+		newStr, _ := m["newString"].(string)
+		if newStr == "" {
+			newStr, _ = m["new_string"].(string)
+		}
+		repAll, _ := m["replaceAll"].(bool)
+		if oldStr == "" || !strings.Contains(content, oldStr) {
+			return "", nil, fmt.Errorf("edit #%d oldString not found in %s", i+1, filePath)
+		}
+		if repAll {
+			content = strings.ReplaceAll(content, oldStr, newStr)
+		} else {
+			content = strings.Replace(content, oldStr, newStr, 1)
+		}
+		applied++
+	}
+	if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
+		return "", nil, err
+	}
+	return fmt.Sprintf("Applied %d edits to %s", applied, filePath), map[string]any{"file": filePath, "applied": applied}, nil
+}
+
+func executeList(dir string, maxDepth int) (string, map[string]any, error) {
+	if maxDepth <= 0 {
+		maxDepth = 2
+	}
+	if maxDepth > 5 {
+		maxDepth = 5
+	}
+	var lines []string
+	var walk func(cur string, depth int)
+	walk = func(cur string, depth int) {
+		if depth > maxDepth || len(lines) >= 250 {
+			return
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			return
+		}
+		indent := strings.Repeat("  ", depth)
+		for _, e := range entries {
+			name := e.Name()
+			if name == ".git" || name == "node_modules" || name == ".cache" {
+				continue
+			}
+			if e.IsDir() {
+				lines = append(lines, indent+name+"/")
+				walk(filepath.Join(cur, name), depth+1)
+			} else {
+				lines = append(lines, indent+name)
+			}
+			if len(lines) >= 250 {
+				return
+			}
+		}
+	}
+	walk(dir, 0)
+	if len(lines) == 0 {
+		return "(empty directory)", map[string]any{"count": 0}, nil
+	}
+	return strings.Join(lines, "\n"), map[string]any{"count": len(lines)}, nil
+}
+
+func executeLSP(ctx context.Context, baseDir, action, file string, line, col int, resolvePath func(string) string) (string, map[string]any, error) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "diagnostics" {
+		diags := lsp.DefaultManager.CachedDiagnostics(baseDir)
+		diags = append(diags, lsp.CollectDiagnostics(ctx, baseDir)...)
+		if len(diags) == 0 {
+			return "No diagnostics reported.", map[string]any{"count": 0}, nil
+		}
+		var out []string
+		for _, d := range diags {
+			out = append(out, fmt.Sprintf("[%s] %s %s:%d — %s", d.Source, d.Severity, d.File, d.Line, d.Message))
+		}
+		return strings.Join(out, "\n"), map[string]any{"count": len(diags)}, nil
+	}
+	if strings.TrimSpace(file) == "" {
+		return "", nil, fmt.Errorf("file is required for lsp action %q", action)
+	}
+	fp := resolvePath(file)
+	client, err := lsp.DefaultManager.GetOrStart(ctx, baseDir, fp)
+	if err != nil {
+		return "", nil, err
+	}
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	switch act {
+	case "symbols", "documentsymbol":
+		syms, err := client.DocumentSymbols(fp)
+		if err != nil {
+			return "", nil, err
+		}
+		b, _ := json.MarshalIndent(syms, "", "  ")
+		return string(b), map[string]any{"count": len(syms)}, nil
+	case "hover":
+		txt, err := client.Hover(fp, line, col)
+		return txt, map[string]any{"action": "hover"}, err
+	case "definition":
+		locs, err := client.Definition(fp, line, col)
+		b, _ := json.MarshalIndent(locs, "", "  ")
+		return string(b), map[string]any{"count": len(locs)}, err
+	case "references":
+		locs, err := client.References(fp, line, col)
+		b, _ := json.MarshalIndent(locs, "", "  ")
+		return string(b), map[string]any{"count": len(locs)}, err
+	case "completion":
+		items, err := client.Completion(fp, line, col)
+		b, _ := json.MarshalIndent(items, "", "  ")
+		return string(b), map[string]any{"count": len(items)}, err
+	default:
+		return "", nil, fmt.Errorf("unsupported lsp action %q", action)
+	}
 }
 
 func executeQuestion(rawQuestions any) (string, map[string]any, error) {

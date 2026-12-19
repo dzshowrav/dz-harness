@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -227,6 +228,62 @@ func (c *Client) Complete(
 	}
 }
 
+func (c *Client) doJSONWithRetry(ctx context.Context, endpoint string, body []byte, headers map[string]string) (*http.Response, error) {
+	const maxAttempts = 3
+	backoff := 400 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			if v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt == maxAttempts-1 || ctx.Err() != nil {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+			continue
+		}
+		retryable := resp.StatusCode == 429 || resp.StatusCode == 500 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 529
+		if !retryable || attempt == maxAttempts-1 {
+			return resp, nil
+		}
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		// Do not retry non-transient quota refusal walls (e.g. FreeUsageLimitError).
+		if strings.Contains(string(peek), "FreeUsageLimitError") {
+			resp.Body = io.NopCloser(bytes.NewReader(peek))
+			return resp, nil
+		}
+		wait := backoff
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 && secs <= 15 {
+				wait = time.Duration(secs) * time.Second
+			}
+		}
+		_ = resp.Body.Close()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		backoff *= 2
+	}
+	return nil, lastErr
+}
+
 func (c *Client) completeOpenAI(
 	ctx context.Context,
 	baseURL, apiKey, modelID, variant string,
@@ -304,16 +361,11 @@ func (c *Client) completeOpenAI(
 	}
 
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return CompletionResult{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
+	hdrs := map[string]string{}
 	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		hdrs["Authorization"] = "Bearer " + apiKey
 	}
-
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.doJSONWithRetry(ctx, baseURL+"/chat/completions", body, hdrs)
 	if err != nil {
 		return CompletionResult{}, err
 	}
@@ -458,23 +510,32 @@ func (c *Client) completeAnthropic(
 	tools []ToolSpec,
 	onDelta func(kind, delta string),
 ) (CompletionResult, error) {
-	var sysPrompt string
+	var sysParts []string
 	antMsgs := make([]map[string]any, 0, len(messages))
 	for _, m := range messages {
 		if m.Role == "system" {
-			sysPrompt = m.Content
+			if strings.TrimSpace(m.Content) != "" {
+				sysParts = append(sysParts, m.Content)
+			}
 			continue
 		}
 		role := m.Role
 		if role == "tool" {
-			role = "user"
+			block := map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolCallID,
+				"content":     m.Content,
+			}
+			// Merge consecutive tool_result blocks into a single user turn (Anthropic strict role alternation).
+			if len(antMsgs) > 0 && antMsgs[len(antMsgs)-1]["role"] == "user" {
+				if existing, ok := antMsgs[len(antMsgs)-1]["content"].([]map[string]any); ok {
+					antMsgs[len(antMsgs)-1]["content"] = append(existing, block)
+					continue
+				}
+			}
 			antMsgs = append(antMsgs, map[string]any{
-				"role": role,
-				"content": []map[string]any{{
-					"type":        "tool_result",
-					"tool_use_id": m.ToolCallID,
-					"content":     m.Content,
-				}},
+				"role":    "user",
+				"content": []map[string]any{block},
 			})
 			continue
 		}
@@ -518,6 +579,7 @@ func (c *Client) completeAnthropic(
 		}
 		antMsgs = append(antMsgs, map[string]any{"role": role, "content": m.Content})
 	}
+	sysPrompt := strings.Join(sysParts, "\n\n")
 
 	maxToks := 8192
 	payload := map[string]any{
@@ -535,30 +597,33 @@ func (c *Client) completeAnthropic(
 		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 	}
 	if sysPrompt != "" {
-		payload["system"] = sysPrompt
+		payload["system"] = []map[string]any{{
+			"type":          "text",
+			"text":          sysPrompt,
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}}
 	}
 	if len(tools) > 0 {
 		antTools := make([]map[string]any, 0, len(tools))
-		for _, t := range tools {
-			antTools = append(antTools, map[string]any{
+		for i, t := range tools {
+			entry := map[string]any{
 				"name":         t.Name,
 				"description":  t.Description,
 				"input_schema": t.Parameters,
-			})
+			}
+			if i == len(tools)-1 {
+				entry["cache_control"] = map[string]any{"type": "ephemeral"}
+			}
+			antTools = append(antTools, entry)
 		}
 		payload["tools"] = antTools
 	}
 
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/messages", bytes.NewReader(body))
-	if err != nil {
-		return CompletionResult{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.doJSONWithRetry(ctx, baseURL+"/messages", body, map[string]string{
+		"x-api-key":         apiKey,
+		"anthropic-version": "2023-06-01",
+	})
 	if err != nil {
 		return CompletionResult{}, err
 	}
@@ -638,14 +703,24 @@ func (c *Client) completeGemini(
 			if fnName == "" {
 				fnName = m.ToolCallID
 			}
+			part := map[string]any{
+				"functionResponse": map[string]any{
+					"name":     fnName,
+					"response": map[string]any{"result": m.Content},
+				},
+			}
+			// Merge consecutive functionResponse parts into one user turn (strict Gemini alternation).
+			if len(contents) > 0 && contents[len(contents)-1]["role"] == "user" {
+				if existing, ok := contents[len(contents)-1]["parts"].([]map[string]any); ok && len(existing) > 0 {
+					if _, isFR := existing[0]["functionResponse"]; isFR {
+						contents[len(contents)-1]["parts"] = append(existing, part)
+						continue
+					}
+				}
+			}
 			contents = append(contents, map[string]any{
-				"role": "user",
-				"parts": []map[string]any{{
-					"functionResponse": map[string]any{
-						"name":     fnName,
-						"response": map[string]any{"result": m.Content},
-					},
-				}},
+				"role":  "user",
+				"parts": []map[string]any{part},
 			})
 			continue
 		}
@@ -706,13 +781,7 @@ func (c *Client) completeGemini(
 
 	body, _ := json.Marshal(payload)
 	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s", baseURL, modelID, apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return CompletionResult{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.doJSONWithRetry(ctx, endpoint, body, nil)
 	if err != nil {
 		return CompletionResult{}, err
 	}

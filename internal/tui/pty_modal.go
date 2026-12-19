@@ -331,6 +331,7 @@ func (m *tuiModel) renderLSPModal() string {
 		}
 	}
 	lines = append(lines, "")
+	lines = append(lines, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("Tip (Termux): go install golang.org/x/tools/gopls@latest · pkg install clang · npm i -g pyright"))
 	lines = append(lines, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render("r refresh · Esc close"))
 
 	return lipgloss.NewStyle().

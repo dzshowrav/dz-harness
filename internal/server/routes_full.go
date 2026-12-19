@@ -25,6 +25,30 @@ import (
 	"github.com/dzshowrav/dz-harness/internal/version"
 )
 
+func isPathWithinDir(baseDir, target string) bool {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = realBase
+	}
+	if realTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
+		absTarget = realTarget
+	} else {
+		return false
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && rel != "..")
+}
+
 type shellProc struct {
 	ID      string `json:"id"`
 	Command string `json:"command"`
@@ -226,6 +250,10 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		dir := requestDirectory(r)
 		rel := strings.TrimPrefix(r.URL.Path, "/api/fs/read/")
 		target := filepath.Join(dir, filepath.Clean("/"+rel))
+		if !isPathWithinDir(dir, target) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "path escapes workspace directory"})
+			return
+		}
 		data, err := os.ReadFile(target)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
@@ -489,21 +517,54 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
-	// MCP add/remove/connect/disconnect/resource
+	// MCP add/remove/connect/disconnect/resource/tools
+	mux.HandleFunc("/api/mcp/tools", func(w http.ResponseWriter, r *http.Request) {
+		dir := requestDirectory(r)
+		cfg := config.MergedConfig(s.Opts.Global, dir)
+		out := []mcp.ToolInfo{}
+		if mcpMap, ok := cfg["mcp"].(map[string]any); ok {
+			for name, entry := range mcpMap {
+				mp, ok := entry.(map[string]any)
+				if !ok {
+					continue
+				}
+				if en, ok := mp["enabled"].(bool); ok && !en {
+					continue
+				}
+				if list, err := mcp.ListTools(r.Context(), name, mp); err == nil {
+					out = append(out, list...)
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tools": out})
+	})
 	mux.HandleFunc("/api/mcp/resource", func(w http.ResponseWriter, r *http.Request) {
 		dir := requestDirectory(r)
 		cfg := config.MergedConfig(s.Opts.Global, dir)
 		out := []map[string]any{}
 		if mcpMap, ok := cfg["mcp"].(map[string]any); ok {
 			for name, entry := range mcpMap {
-				mp, _ := entry.(map[string]any)
-				typ, _ := mp["type"].(string)
-				out = append(out, map[string]any{
-					"server": name,
-					"uri":    "mcp://" + name + "/resources",
-					"name":   name,
-					"type":   typ,
-				})
+				mp, ok := entry.(map[string]any)
+				if !ok {
+					continue
+				}
+				if en, ok := mp["enabled"].(bool); ok && !en {
+					continue
+				}
+				list, err := mcp.ListResources(r.Context(), name, mp)
+				if err != nil {
+					out = append(out, map[string]any{"server": name, "error": err.Error()})
+					continue
+				}
+				for _, res := range list {
+					out = append(out, map[string]any{
+						"server":      res.Server,
+						"uri":         res.URI,
+						"name":        res.Name,
+						"description": res.Description,
+						"mimeType":    res.MimeType,
+					})
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, out)
