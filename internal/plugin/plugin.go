@@ -188,9 +188,9 @@ func ListPlugins(cfg map[string]any, directory string) []PluginInfo {
 	return out
 }
 
-// AddPluginToGlobalConfig adds a package specifier to ~/.config/opencode/opencode.json.
+// AddPluginToGlobalConfig adds a package specifier to ~/.config/dz-harness/dz-harness.json.
 func AddPluginToGlobalConfig(g paths.Global, spec string) error {
-	p := filepath.Join(g.Config, "opencode.json")
+	p := filepath.Join(g.Config, "dz-harness.json")
 	root := map[string]any{}
 	if data, err := os.ReadFile(p); err == nil {
 		_ = config.ParseJSONC(data, &root)
@@ -210,9 +210,9 @@ func AddPluginToGlobalConfig(g paths.Global, spec string) error {
 	return os.WriteFile(p, append(b, '\n'), 0o644)
 }
 
-// RemovePluginFromGlobalConfig removes a package specifier from ~/.config/opencode/opencode.json.
+// RemovePluginFromGlobalConfig removes a package specifier from ~/.config/dz-harness/dz-harness.json.
 func RemovePluginFromGlobalConfig(g paths.Global, spec string) (bool, error) {
-	p := filepath.Join(g.Config, "opencode.json")
+	p := filepath.Join(g.Config, "dz-harness.json")
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return false, err
@@ -285,10 +285,10 @@ func CheckPackages(cfg map[string]any) []PackageUpdateInfo {
 	return out
 }
 
-// UpdatePackages checks configured package plugins and updates outdated specs in global opencode.json.
+// UpdatePackages checks configured package plugins and updates outdated specs in global dz-harness.json.
 func UpdatePackages(g paths.Global, cfg map[string]any, target string) ([]PackageUpdateInfo, error) {
 	items := CheckPackages(cfg)
-	p := filepath.Join(g.Config, "opencode.json")
+	p := filepath.Join(g.Config, "dz-harness.json")
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return items, nil

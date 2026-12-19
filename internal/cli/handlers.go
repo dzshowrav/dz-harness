@@ -2012,12 +2012,12 @@ func handleUpgrade(ctx *ParsedContext) int {
 	latest := version.Version
 	if target == "" {
 		client := &http.Client{Timeout: 4 * time.Second}
-		if resp, err := client.Get("https://registry.npmjs.org/opencode-ai/latest"); err == nil {
-			var pkg struct {
-				Version string `json:"version"`
+		if resp, err := client.Get("https://api.github.com/repos/dzshowrav/dz-harness/releases/latest"); err == nil {
+			var rel struct {
+				TagName string `json:"tag_name"`
 			}
-			if json.NewDecoder(resp.Body).Decode(&pkg) == nil && pkg.Version != "" {
-				latest = pkg.Version
+			if json.NewDecoder(resp.Body).Decode(&rel) == nil && rel.TagName != "" {
+				latest = strings.TrimPrefix(rel.TagName, "v")
 			}
 			_ = resp.Body.Close()
 		}

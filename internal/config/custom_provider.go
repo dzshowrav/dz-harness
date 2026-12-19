@@ -58,7 +58,7 @@ func SaveCustomProvider(g paths.Global, spec CustomProviderSpec) (CustomProvider
 		}
 	}
 
-	p := filepath.Join(g.Config, "opencode.json")
+	p := filepath.Join(g.Config, "dz-harness.json")
 	root := map[string]any{}
 	if data, err := os.ReadFile(p); err == nil {
 		if err := ParseJSONC(data, &root); err != nil {
@@ -133,7 +133,7 @@ func SaveCustomProvider(g paths.Global, spec CustomProviderSpec) (CustomProvider
 // DeleteCustomProvider removes `provider.<id>` from global opencode.json.
 func DeleteCustomProvider(g paths.Global, id string) (bool, error) {
 	id = strings.ToLower(strings.TrimSpace(id))
-	p := filepath.Join(g.Config, "opencode.json")
+	p := filepath.Join(g.Config, "dz-harness.json")
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

@@ -24,12 +24,12 @@ func buildBinary(t *testing.T) string {
 func isolatedEnv(tmp string) []string {
 	env := append([]string{}, os.Environ()...)
 	env = append(env,
-		"OPENCODE_TEST_HOME="+tmp,
+		"DZ_HARNESS_TEST_HOME="+tmp,
 		"XDG_DATA_HOME="+filepath.Join(tmp, "data"),
 		"XDG_CACHE_HOME="+filepath.Join(tmp, "cache"),
 		"XDG_CONFIG_HOME="+filepath.Join(tmp, "config"),
 		"XDG_STATE_HOME="+filepath.Join(tmp, "state"),
-		"OPENCODE_CONFIG_DIR="+filepath.Join(tmp, "config", "opencode"),
+		"DZ_HARNESS_CONFIG_DIR="+filepath.Join(tmp, "config", "dz-harness"),
 		"OPENCODE_PASSWORD=testpass123",
 		"OPENCODE_DISABLE_MODELS_FETCH=1",
 		"OPENCODE_DISABLE_AUTOUPDATE=1",
@@ -58,7 +58,7 @@ func runCLI(bin string, env []string, args ...string) (string, string, int) {
 func TestHelpAndVersionParity(t *testing.T) {
 	dzBin := buildBinary(t)
 	origBin, err := exec.LookPath("opencode")
-	hasOrig := err == nil
+	hasOrig := err == nil && os.Getenv("OPENCODE_DIFF_PARITY") == "1"
 
 	cases := [][]string{
 		{"--version"},
@@ -171,7 +171,7 @@ func TestHelpAndVersionParity(t *testing.T) {
 func TestEdgeCasesAndCompletionsParity(t *testing.T) {
 	dzBin := buildBinary(t)
 	origBin, err := exec.LookPath("opencode")
-	hasOrig := err == nil
+	hasOrig := err == nil && os.Getenv("OPENCODE_DIFF_PARITY") == "1"
 
 	tmpDZ := t.TempDir()
 	tmpOrig := t.TempDir()

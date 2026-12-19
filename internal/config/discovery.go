@@ -12,9 +12,9 @@ import (
 )
 
 // ConfigNames lists config filenames in priority order (jsonc overrides json).
-var ConfigNames = []string{"opencode.json", "opencode.jsonc"}
+var ConfigNames = []string{"dz-harness.json", "dz-harness.jsonc", "opencode.json", "opencode.jsonc"}
 
-// SourceEntry mirrors OpenCode's /api/config response items (`directory` or `document`).
+// SourceEntry mirrors the /api/config response items (`directory` or `document`).
 type SourceEntry struct {
 	Type   string         `json:"type"`
 	Path   string         `json:"path,omitempty"`
@@ -26,7 +26,7 @@ type SourceEntry struct {
 func SystemDirectory() string {
 	switch runtime.GOOS {
 	case "darwin":
-		return "/Library/Application Support/opencode"
+		return "/Library/Application Support/dz-harness"
 	case "windows":
 		winDir := os.Getenv("WINDIR")
 		if winDir == "" {
@@ -36,9 +36,9 @@ func SystemDirectory() string {
 		if vol == "" {
 			vol = "C:"
 		}
-		return filepath.Join(vol+string(filepath.Separator), "ProgramData", "opencode")
+		return filepath.Join(vol+string(filepath.Separator), "ProgramData", "dz-harness")
 	default:
-		return "/etc/opencode"
+		return "/etc/dz-harness"
 	}
 }
 
@@ -107,13 +107,13 @@ func DiscoverConfigEntries(g paths.Global, directory string) []SourceEntry {
 		}
 	}
 
-	if explicit := os.Getenv("OPENCODE_CONFIG"); explicit != "" {
+	if explicit := os.Getenv("DZ_HARNESS_CONFIG"); explicit != "" {
 		if entry, ok := loadFileEntry(explicit); ok {
 			entries = append(entries, entry)
 		}
 	}
 
-	disableProject := isTruthy(os.Getenv("OPENCODE_CONFIG_PROJECT_DISABLE")) || isTruthy(os.Getenv("OPENCODE_DISABLE_PROJECT_CONFIG"))
+	disableProject := isTruthy(os.Getenv("DZ_HARNESS_CONFIG_PROJECT_DISABLE")) || isTruthy(os.Getenv("DZ_HARNESS_DISABLE_PROJECT_CONFIG"))
 	if !disableProject && directory != "" {
 		ancestors := walkUpDirs(directory)
 		// Reverse so root-most ancestor comes first and closest project directory wins.
@@ -128,6 +128,10 @@ func DiscoverConfigEntries(g paths.Global, directory string) []SourceEntry {
 					entries = append(entries, entry)
 				}
 			}
+			dotDZ := filepath.Join(dir, ".dz-harness")
+			if st, err := os.Stat(dotDZ); err == nil && st.IsDir() {
+				entries = append(entries, loadDirEntries(dotDZ)...)
+			}
 			dotOpencode := filepath.Join(dir, ".opencode")
 			if st, err := os.Stat(dotOpencode); err == nil && st.IsDir() {
 				entries = append(entries, loadDirEntries(dotOpencode)...)
@@ -135,13 +139,13 @@ func DiscoverConfigEntries(g paths.Global, directory string) []SourceEntry {
 		}
 	}
 
-	if content := os.Getenv("OPENCODE_CONFIG_CONTENT"); content != "" {
+	if content := os.Getenv("DZ_HARNESS_CONFIG_CONTENT"); content != "" {
 		var parsed map[string]any
 		sub := SubstituteVariables(content, directory)
 		if err := ParseJSONC([]byte(sub), &parsed); err == nil && parsed != nil {
 			entries = append(entries, SourceEntry{
 				Type:   "document",
-				Source: "OPENCODE_CONFIG_CONTENT",
+				Source: "DZ_HARNESS_CONFIG_CONTENT",
 				Info:   parsed,
 			})
 		}

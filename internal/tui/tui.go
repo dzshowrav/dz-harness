@@ -2232,7 +2232,7 @@ func (m *tuiModel) overlayItems() []overlayItem {
 			case 3:
 				items = append(items, overlayItem{Label: "Next: Model ID(s)", Hint: "Enter skips for local", Value: "__next__"})
 			case 4:
-				items = append(items, overlayItem{Label: "Save custom provider", Hint: "writes opencode.json", Value: "__next__"})
+				items = append(items, overlayItem{Label: "Save custom provider", Hint: "writes dz-harness.json", Value: "__next__"})
 			}
 			items = append(items, overlayItem{Label: "<- Cancel", Hint: "Esc", Value: "__cancel_custom__"})
 		} else if m.connectInteg != "" {

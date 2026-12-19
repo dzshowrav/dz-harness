@@ -20,7 +20,7 @@ import (
 
 func testGlobals(t *testing.T, root string) paths.Global {
 	t.Helper()
-	t.Setenv("OPENCODE_TEST_HOME", root)
+	t.Setenv("DZ_HARNESS_TEST_HOME", root)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))

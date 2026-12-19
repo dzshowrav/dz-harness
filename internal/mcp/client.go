@@ -90,7 +90,7 @@ func AddToConfig(g paths.Global, directory, name string, entry map[string]any, g
 	if global {
 		targetDir = g.Config
 	}
-	targetFile := filepath.Join(targetDir, "opencode.json")
+	targetFile := filepath.Join(targetDir, "dz-harness.json")
 	for _, cand := range config.ConfigNames {
 		p := filepath.Join(targetDir, cand)
 		if _, err := os.Stat(p); err == nil {
