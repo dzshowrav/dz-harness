@@ -3115,11 +3115,19 @@ func (m *tuiModel) refreshViewport() {
 				if durLabel != "" {
 					durPart = lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(" " + durLabel)
 				}
-				cardText := fmt.Sprintf("%s %s %s", icon, toolTitle, lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(t.Input, maxInt(10, contentW-26))))
+				suffix := ""
 				if diffBadge != "" {
-					cardText += "  " + diffBadge
+					suffix += "  " + diffBadge
 				}
-				cardText += durPart + hintPart
+				suffix += durPart + hintPart
+				cardInnerW := maxInt(16, mainW-6)
+				inpBudget := cardInnerW - 2 - lipgloss.Width(toolTitle) - 1 - lipgloss.Width(suffix)
+				inpStr := ""
+				if inpBudget >= 6 && strings.TrimSpace(t.Input) != "" {
+					cleanInp := strings.ReplaceAll(strings.TrimSpace(t.Input), "\n", " ")
+					inpStr = " " + lipgloss.NewStyle().Foreground(m.pal.TextMuted).Render(truncateStr(cleanInp, inpBudget))
+				}
+				cardText := fmt.Sprintf("%s %s%s%s", icon, toolTitle, inpStr, suffix)
 				if diffBody != "" {
 					cardText += "\n" + diffBody
 				}

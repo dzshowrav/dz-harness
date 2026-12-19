@@ -65,10 +65,11 @@ func TestReasoningAndThinkTagStreaming(t *testing.T) {
 		t.Fatalf("thinkSplitter mismatch: reason=%q text=%q", gotReason, gotText)
 	}
 
-	// 2. OpenRouter delta.reasoning + reasoning_details SSE
+	// 2. OpenRouter delta.reasoning + reasoning_details SSE (including same-chunk duplicates)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning\":\"Let me check. \"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning\":\"Let me \",\"reasoning_content\":\"Let me \",\"reasoning_details\":[{\"text\":\"Let me \"}]}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning\":\"check. \",\"reasoning_details\":[{\"text\":\"check. \"}]}}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"summary\":\"Verified.\"}]}}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"<think>inner</think>Answer!\"}}]}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
@@ -81,8 +82,8 @@ func TestReasoningAndThinkTagStreaming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res.Reasoning, "Let me check.") || !strings.Contains(res.Reasoning, "Verified.") || !strings.Contains(res.Reasoning, "inner") {
-		t.Fatalf("expected all reasoning sources captured, got %q", res.Reasoning)
+	if strings.Count(res.Reasoning, "Let me ") != 1 || strings.Count(res.Reasoning, "check. ") != 1 || !strings.Contains(res.Reasoning, "Verified.") || !strings.Contains(res.Reasoning, "inner") {
+		t.Fatalf("expected deduplicated reasoning without doubled tokens, got %q", res.Reasoning)
 	}
 	if res.Text != "Answer!" {
 		t.Fatalf("expected clean assistant text without think tags, got %q", res.Text)

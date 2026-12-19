@@ -452,15 +452,18 @@ func (c *Client) completeOpenAI(
 		}
 		if ch.Delta.ReasoningContent != "" {
 			emit("reasoning", ch.Delta.ReasoningContent)
-		}
-		if ch.Delta.Reasoning != "" {
+		} else if ch.Delta.Reasoning != "" {
 			emit("reasoning", ch.Delta.Reasoning)
-		}
-		for _, rd := range ch.Delta.ReasoningDetails {
-			if rd.Text != "" {
-				emit("reasoning", rd.Text)
-			} else if rd.Summary != "" {
-				emit("reasoning", rd.Summary)
+		} else {
+			for _, rd := range ch.Delta.ReasoningDetails {
+				if rd.Text != "" {
+					if res.Reasoning != "" && rd.Text == res.Reasoning && len(rd.Text) > 20 {
+						continue
+					}
+					emit("reasoning", rd.Text)
+				} else if rd.Summary != "" {
+					emit("reasoning", rd.Summary)
+				}
 			}
 		}
 		if ch.Delta.Content != "" {
@@ -999,15 +1002,15 @@ func parseOpenAINonSSE(raw []byte, res *CompletionResult, emit func(kind, delta 
 	res.FinishReason = ch.FinishReason
 	if ch.Message.ReasoningContent != "" {
 		emit("reasoning", ch.Message.ReasoningContent)
-	}
-	if ch.Message.Reasoning != "" {
+	} else if ch.Message.Reasoning != "" {
 		emit("reasoning", ch.Message.Reasoning)
-	}
-	for _, rd := range ch.Message.ReasoningDetails {
-		if rd.Text != "" {
-			emit("reasoning", rd.Text)
-		} else if rd.Summary != "" {
-			emit("reasoning", rd.Summary)
+	} else {
+		for _, rd := range ch.Message.ReasoningDetails {
+			if rd.Text != "" {
+				emit("reasoning", rd.Text)
+			} else if rd.Summary != "" {
+				emit("reasoning", rd.Summary)
+			}
 		}
 	}
 	if ch.Message.Content != "" {
